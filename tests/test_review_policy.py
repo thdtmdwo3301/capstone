@@ -268,6 +268,52 @@ class LiveReviewPolicyTests(unittest.TestCase):
         self.assertTrue(self.engine.review_pending); self.assertEqual(self.engine.reviewed_points,0)
         self.assertEqual(sum(e.kind=='REVIEW_REQUESTED' for e in read_snapshot(self.cfg.log_path).events),1)
 
+    def test_failed_launch_retries_with_interval_and_logs_recovery_once(self):
+        self.opener.side_effect = [None, OSError('synthetic failure'), self.process]
+        self.add(51); self.tick(100)
+        self.assertTrue(self.review.open_failed)
+        for now in (100.1, 101, 104.99): self.tick(now)
+        self.assertEqual(self.opener.call_count, 1)
+        self.tick(105)
+        self.assertEqual(self.opener.call_count, 2)
+        self.tick(109); self.tick(110); self.tick(111)
+        self.assertEqual(self.opener.call_count, 3)
+        self.assertFalse(self.review.open_failed)
+        self.assertEqual((self.engine.total_points, self.engine.reviewed_points), (51, 0))
+        self.assertTrue(self.engine.review_pending)
+        kinds = [e.kind for e in read_snapshot(self.cfg.log_path).events]
+        self.assertEqual(kinds.count('REVIEW_WINDOW_FAILED'), 1)
+        self.assertEqual(kinds.count('REVIEW_WINDOW_RECOVERED'), 1)
+        self.process.poll.return_value = 0
+        self.tick(999)
+        self.assertEqual(self.opener.call_count, 3)  # normal close is not a failed launch
+
+    def test_failed_manual_reopen_is_retried_but_success_does_not_delay_new_call(self):
+        self.add(51); self.tick(100)
+        self.process.poll.return_value = 0
+        self.opener.return_value = None
+        self.assertFalse(self.review.open_window(101))
+        self.opener.return_value = self.process
+        self.process.poll.return_value = None
+        self.tick(105)
+        self.assertTrue(self.review.open_failed)
+        self.tick(106)
+        self.assertFalse(self.review.open_failed)
+        self.assertEqual(self.opener.call_count, 3)
+        self.assertTrue(self.engine.review_pending)
+
+    def test_failed_popup_remote_connection_suppresses_retry_then_falls_back(self):
+        self.opener.return_value = None
+        self.add(51); self.tick(100)
+        self.review.remote_active = lambda: True
+        self.tick(106); self.tick(120)
+        self.opener.assert_called_once()
+        self.review.remote_active = lambda: False
+        self.opener.return_value = self.process
+        self.tick(121)
+        self.assertEqual(self.opener.call_count, 2)
+        self.assertFalse(self.review.open_failed)
+
     def test_continue_preserves_c_and_events_arriving_during_review_realert(self):
         self.add(51); self.tick(100)
         cutoff=read_snapshot(self.cfg.log_path)

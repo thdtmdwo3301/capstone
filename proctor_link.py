@@ -145,6 +145,8 @@ class SeatState:
     latest_event: object = None
     event_ids: set = field(default_factory=set)
     ended: bool = False
+    video_status: str = ''
+    review_failed: bool = False
 
     def online(self, now=None):
         return not self.ended and (time.monotonic() if now is None else now)-self.last_seen < STALE_SEC
@@ -217,6 +219,14 @@ class SeatRegistry:
                     event_id=event.row['EventId']
                     if event_id not in state.event_ids:
                         state.event_ids.add(event_id)
+                        if event.kind == 'VIDEO_STATUS':
+                            from monitor_health import VIDEO_MESSAGES
+                            value = event.row['Value']
+                            state.video_status = value if value in VIDEO_MESSAGES else ''
+                        elif event.kind == 'REVIEW_WINDOW_FAILED':
+                            state.review_failed = True
+                        elif event.kind == 'REVIEW_WINDOW_RECOVERED':
+                            state.review_failed = False
                         if event.contribution>0:
                             state.latest_event=event
                             state.blink_until=time.monotonic()+6

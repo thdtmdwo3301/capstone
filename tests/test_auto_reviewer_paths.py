@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import tkinter as tk
 import unittest
 from unittest.mock import MagicMock, patch
@@ -52,6 +53,11 @@ class AutoReviewerPathTests(unittest.TestCase):
             try:
                 self.assertEqual(ui.path,logger.session_path)
                 self.assertEqual(ui.review_dir,directory/'reviews')
+                deadline = time.monotonic() + 3
+                while ui.snapshot is None and time.monotonic() < deadline:
+                    root.update(); time.sleep(.01)
+                self.assertIsNotNone(ui.snapshot)
+                self.assertEqual(ui.review_snapshot.cumulative, 51)
                 add(55,110);ui._refresh(True)
                 self.assertEqual(ui.review_snapshot.cumulative,51)
                 ui.reviewer.set('synthetic proctor');ui.decision.set('계속 응시')
@@ -71,6 +77,9 @@ class AutoReviewerPathTests(unittest.TestCase):
                 self.assertEqual(engine.unreviewed_points,55)
                 self.assertEqual(read_snapshot(logger.session_path).latest.reviewed,51)
                 ui._poll()
+                deadline = time.monotonic() + 3
+                while ui.snapshot.latest.reviewed != 51 and time.monotonic() < deadline:
+                    root.update(); time.sleep(.01)
                 self.assertIsNone(ui.pending_command)
                 self.assertEqual(ui.snapshot.latest.reviewed,51)
             finally:

@@ -1,4 +1,4 @@
-"""Minimal camera UI: timed notices for accepted, scored events only."""
+"""Camera UI: scored events and separate technical monitoring notices."""
 from __future__ import annotations
 
 import os
@@ -185,7 +185,7 @@ def _draw_notices(frame, notices: list[_Notice]) -> None:
 
 
 def render(frame, vision: VisionFrameResult, engine, keyboard_monitor,
-           window_monitor, recent_events, now: float, config: Config) -> None:
+           window_monitor, recent_events, now: float, config: Config, *, health=None) -> None:
     # All scoring, calibration, logging and review state remain owned by their
     # original components. Rendering must not acknowledge or create an event.
     if vision.bbox:
@@ -195,6 +195,14 @@ def render(frame, vision: VisionFrameResult, engine, keyboard_monitor,
             cv2.circle(frame, iris, 4, (255, 0, 255), -1)
 
     notices = []
+    if health is not None:
+        for message in health.messages:
+            notices.append(_Notice(*message, tone='error'))
+        if health.video_status == 'CAMERA_READ_FAILED':
+            notices.append(_Notice('재연결 후 R 키로 다시 시도할 수 있습니다',
+                                  '자동 재연결은 최대 3회입니다. 감시 종료는 기존 종료 조작을 사용하세요.',
+                                  'Press R to retry after reconnecting the camera',
+                                  'Up to three automatic retries. The exam is not stopped.', 'info'))
     if keyboard_monitor.hook_failed:
         notices.append(_Notice(
             "키보드 감시가 중단되었습니다", "감독관에게 알려 프로그램 상태를 확인해 주세요.",
@@ -207,7 +215,7 @@ def render(frame, vision: VisionFrameResult, engine, keyboard_monitor,
         notices.append(_Notice(
             "감독관 확인을 기다리고 있습니다", "시험은 계속 진행할 수 있습니다.",
             "Waiting for proctor review", "You may continue the exam.", "review"))
-    if not vision.calibration_ready:
+    if not vision.calibration_ready and not (health and health.video_status == "CAMERA_READ_FAILED"):
         progress = round(max(0.0, min(1.0, vision.calibration_progress))*100)
         detail = ("카메라 안에 얼굴을 맞추고 정면을 바라봐 주세요."
                   if not vision.face_count else "정면을 바라보고 잠시 움직이지 말아 주세요.")

@@ -13,13 +13,16 @@ import time
 from collections import deque
 
 import cv2
+import numpy as np
 
 from activity_monitor import ClipboardChangeMonitor, WindowActivityMonitor
 from config import Config
 from event_logger import EventLogger, print_summary
 from exit_monitor import ExitMonitor
 from keyboard_monitor import KeyboardMonitor
-from models import RiskEvent
+from camera_reader import CameraReader
+from monitor_health import MonitoringHealth
+from models import RiskEvent, VisionFrameResult
 from risk_engine import RiskEngine
 from review_control import ReviewControl
 from review_session import ReviewSession
@@ -157,6 +160,11 @@ def main(profile: ExamProfile | None = None, display_mode: str | None = None, co
     exit_monitor = ExitMonitor(stop_event, keyboard_monitor)
     vision_monitor: VisionMonitor | None = None
     cap = None
+    camera_reader = None
+    camera_was_failed = False
+    health = MonitoringHealth()
+    vision = VisionFrameResult()
+    last_frame = np.zeros((480, 640, 3), dtype=np.uint8)
     preview_created = False
     target = None
     stop_error = None
@@ -216,14 +224,20 @@ def main(profile: ExamProfile | None = None, display_mode: str | None = None, co
             print("실제 운용 모드: 보정 중에만 영상 표시. 완료 후 영상은 자동으로 닫히며 감시는 계속됩니다.")
         print("감시 종료 시 이번 세션의 시험 앱도 닫힙니다.")
 
-        while cap.isOpened() and not stop_event.is_set():
+        if config.use_webcam:
+            camera_reader = CameraReader(cap, source)
+
+        while not stop_event.is_set():
             if control_panel is not None:
                 control_panel.pump()
                 if stop_event.is_set():
                     end_reason = 'CONTROL_PANEL_STOP'
                     break
                 if control_panel.take_reset_request():
-                    _reset_calibration(vision_monitor, engine, logger)
+                    if camera_reader is not None and camera_reader.failed:
+                        camera_reader.retry()
+                    else:
+                        _reset_calibration(vision_monitor, engine, logger)
                 control_active = control_panel.is_foreground()
                 if control_active != control_was_active:
                     control_was_active = control_active
@@ -242,42 +256,58 @@ def main(profile: ExamProfile | None = None, display_mode: str | None = None, co
                 end_reason = command.action.upper()
                 stop_event.set()
                 break
-            success, frame = cap.read()
-            if not success:
-                print("영상 재생 종료")
-                break
-            if config.use_webcam:
-                frame = cv2.flip(frame, 1)
-            height, width = frame.shape[:2]
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             now = time.monotonic()
-            timestamp_ms = (
-                int((now - session_start) * 1000)
-                if config.use_webcam else int(frame_count * 1000 / fps)
-            )
-            timestamp_ms = max(timestamp_ms, last_timestamp_ms + 1)
-            last_timestamp_ms, frame_count = timestamp_ms, frame_count + 1
+            if camera_reader is not None:
+                frame = camera_reader.read(now)
+                camera_failed = camera_reader.failed
+                if camera_failed != camera_was_failed:
+                    camera_was_failed = camera_failed
+                    logger.write(RiskEvent(now, 'system',
+                        'CAMERA_READ_FAILED' if camera_failed else 'CAMERA_RECOVERED', 0,
+                        context='웹캠 기술 장애; 시험 앱·입력 감시 유지' if camera_failed else '동일 세션에서 웹캠 수신 복구'),
+                        engine.score, engine.state)
+                    if camera_failed:
+                        vision_monitor.suspend()
+                        vision = VisionFrameResult(calibration_ready=vision.calibration_ready)
+                        engine.set_active_visual(set())
+                if camera_failed:
+                    last_frame = np.zeros_like(last_frame)
+            else:
+                success, frame = cap.read()
+                if not success:
+                    end_reason = 'VIDEO_EOF'
+                    print('영상 파일 재생 종료')
+                    break
+                camera_failed = False
 
-            vision = vision_monitor.process(rgb, width, height, timestamp_ms, now)
-            engine.set_active_visual(vision.confirmed_active)
-            durations = dict(vision.durations)
+            if frame is not None:
+                if config.use_webcam:
+                    frame = cv2.flip(frame, 1)
+                last_frame = frame
+                height, width = frame.shape[:2]
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                timestamp_ms = (
+                    int((now - session_start) * 1000)
+                    if config.use_webcam else int(frame_count * 1000 / fps)
+                )
+                timestamp_ms = max(timestamp_ms, last_timestamp_ms + 1)
+                last_timestamp_ms, frame_count = timestamp_ms, frame_count + 1
+                vision = vision_monitor.process(rgb, width, height, timestamp_ms, now)
+                engine.set_active_visual(vision.confirmed_active)
+
+            durations = dict(vision.durations) if not camera_failed else {}
             focus_since = window_monitor.focus_lost_since
             if window_monitor.focus_lost and focus_since is not None:
-                durations["WINDOW_FOCUS_LOST"] = max(0.0, now - focus_since)
+                durations['WINDOW_FOCUS_LOST'] = max(0.0, now - focus_since)
             engine.set_sustained(durations)
             _drain_events(event_queue, engine, logger, recent_events)
-            for event in vision.events:
-                _add_and_log(engine, logger, event, recent_events)
-
-            if vision.calibration_just_completed and vision.calibration_baseline:
-                baseline = ",".join(
-                    f"{name}={value:.5f}"
-                    for name, value in vision.calibration_baseline.items()
-                )
-                logger.write(RiskEvent(
-                    now, "system", "CALIBRATION_COMPLETE", 0.0,
-                    value=str(vision.calibration_samples), context=baseline,
-                ), engine.score, engine.state)
+            if frame is not None:
+                for event in vision.events:
+                    _add_and_log(engine, logger, event, recent_events)
+                if vision.calibration_just_completed and vision.calibration_baseline:
+                    baseline = ','.join(f'{name}={value:.5f}' for name, value in vision.calibration_baseline.items())
+                    logger.write(RiskEvent(now, 'system', 'CALIBRATION_COMPLETE', 0.0,
+                        value=str(vision.calibration_samples), context=baseline), engine.score, engine.state)
 
             transition = engine.refresh(now)
             if transition:
@@ -288,8 +318,12 @@ def main(profile: ExamProfile | None = None, display_mode: str | None = None, co
                 ), engine.score, engine.state)
 
             review.tick(now)
+            for event in health.update(vision, now, camera_failed=camera_failed,
+                                       review_failed=review.open_failed and engine.review_pending and not review.remote_active()):
+                logger.write(event, engine.score, engine.state)
             if remote_sender is not None:
-                remote_sender.submit(frame)
+                if frame is not None:
+                    remote_sender.submit(frame)
                 connected = remote_sender.connected
                 if connected != remote_was_connected:
                     remote_was_connected = connected
@@ -302,20 +336,26 @@ def main(profile: ExamProfile | None = None, display_mode: str | None = None, co
                     control_panel.set_connection_status(remote_sender.status)
 
             if config.show_monitor_window:
-                render(frame, vision, engine, keyboard_monitor, window_monitor,
-                       recent_events, now, config)
-                cv2.imshow(WINDOW_TITLE, frame)
+                display_frame = last_frame.copy()
+                render(display_frame, vision, engine, keyboard_monitor, window_monitor,
+                       recent_events, now, config, health=health)
+                cv2.imshow(WINDOW_TITLE, display_frame)
                 key_code = cv2.waitKey(delay) & 0xFF
                 if _window_closed():
                     stop_event.set()
                     break
                 # The keyboard monitor retains the modified-ESC guard.
                 if key_code in (ord("r"), ord("R")):
-                    _reset_calibration(vision_monitor, engine, logger)
+                    if camera_reader is not None and camera_reader.failed:
+                        camera_reader.retry()
+                    else:
+                        _reset_calibration(vision_monitor, engine, logger)
             else:
-                control_panel.update_status(vision, engine, keyboard_monitor, frame=frame)
+                control_panel.update_status(vision, engine, keyboard_monitor, frame=frame, health=health)
                 # Tk shows only the calibration preview; analysis/transmission keep running.
                 stop_event.wait(delay / 1000.0)
+            if frame is None:
+                stop_event.wait(.02)
 
     finally:
         stop_event.set()
@@ -323,7 +363,9 @@ def main(profile: ExamProfile | None = None, display_mode: str | None = None, co
         keyboard_monitor.join()
         window_monitor.join()
         clipboard_monitor.join()
-        if cap is not None:
+        if camera_reader is not None:
+            camera_reader.close()
+        elif cap is not None:
             cap.release()
         if vision_monitor is not None:
             vision_monitor.close()

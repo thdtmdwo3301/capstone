@@ -14,6 +14,7 @@ from PIL import Image, ImageTk
 
 from camera_layout import reflow_cameras
 from proctor_link import SupervisorServer, STALE_SEC
+from monitor_health import VIDEO_MESSAGES
 from reviewer_data import event_name
 from ui_theme import apply_theme, header, BG
 
@@ -46,7 +47,8 @@ class CameraTile(tk.Frame):
         self.review_state=state
         self.review_button.configure(state="normal" if state is not None and state.snapshot else "disabled")
         online=state is not None and state.online(now)
-        fresh=online and state.frame and now-state.frame_at<STALE_SEC
+        video_status = getattr(state, 'video_status', '')
+        fresh=online and state.frame and now-state.frame_at<STALE_SEC and video_status != 'CAMERA_READ_FAILED'
         pending=state is not None and not state.ended and state.snapshot and state.snapshot.latest and state.snapshot.latest.row['ReviewPending']=='1'
         flashing=online and now<state.blink_until and int(now/0.7)%2==0
         self.configure(background='#f5a524' if flashing else '#c64b55' if pending else '#315bdb' if self.selected else '#dce3ee')
@@ -64,6 +66,8 @@ class CameraTile(tk.Frame):
         else:
             self.photo=None;self.frame_version=None;self.canvas.delete('all')
             text='연결 대기' if state is None else '시험 종료' if state.ended else '영상 수신 대기' if online else '연결 끊김'
+            if online and video_status == 'CAMERA_READ_FAILED':
+                text = '카메라 수신 장애 · 시험 계속 중'
             self.canvas.create_text(width/2,height/2,text=text,fill='#cbd5e1',font=('Malgun Gothic',13))
         if state is None: status='응시자 PC가 연결되면 표시됩니다'
         elif state.ended: status='시험 종료 · 기록 확인 가능'
@@ -72,6 +76,8 @@ class CameraTile(tk.Frame):
         elif state.latest_event:
             status=f"{state.latest_event.row['WallTime'][11:19]} · {event_name(state.latest_event.kind)} +{state.latest_event.contribution:g}"
         else: status='감시 중 · 새 점수 사건 없음'
+        if online and video_status in VIDEO_MESSAGES:
+            status = VIDEO_MESSAGES[video_status][0] + (' · 감독관 확인 필요' if pending else '')
         self.status.configure(text=status,foreground='#a52a39' if pending else '#64748b')
 
 

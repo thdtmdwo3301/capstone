@@ -36,7 +36,8 @@ class OperationPanel:
         buttons = ttk.Frame(panel)
         buttons.pack(fill="x")
         ttk.Button(buttons, text="감독관 확인창", command=self._open_review).pack(side="left")
-        ttk.Button(buttons, text="얼굴 재보정", command=self._request_reset).pack(side="left", padx=8)
+        self.reset_button = ttk.Button(buttons, text="얼굴 재보정", command=self._request_reset)
+        self.reset_button.pack(side="left", padx=8)
         ttk.Button(buttons, text="최소화", command=self.minimize).pack(side="right")
         self.confirmation = ttk.Frame(panel)
         ttk.Label(self.confirmation, text="감시와 이번 시험 앱을 종료합니다. 답안을 먼저 저장하세요.",
@@ -130,8 +131,13 @@ class OperationPanel:
         canvas.itemconfigure(self.calibration_image, image=self.calibration_photo)
         canvas.coords(self.calibration_image, width/2, height/2)
 
-    def update_status(self, vision, engine, keyboard_monitor, *, frame=None):
-        self._update_calibration_preview(vision, frame)
+    def update_status(self, vision, engine, keyboard_monitor, *, frame=None, health=None):
+        camera_failed = bool(health and health.video_status == 'CAMERA_READ_FAILED')
+        self.reset_button.configure(text='카메라 다시 연결' if camera_failed else '얼굴 재보정')
+        if camera_failed:
+            self._close_calibration_preview()
+        else:
+            self._update_calibration_preview(vision, frame)
         if keyboard_monitor.hook_failed:
             title, detail = "키보드 감시 확인이 필요합니다", "감독관에게 알려 프로그램 상태를 확인해 주세요."
         elif engine.review_pending:
@@ -145,6 +151,17 @@ class OperationPanel:
             detail += " 감독관 확인 대기도 유지됩니다."
         if engine.review_pending and not vision.calibration_ready:
             detail += " 얼굴 재보정도 진행 중이므로 정면을 바라봐 주세요."
+        if health and health.messages:
+            messages = health.messages
+            previous = title if engine.review_pending or keyboard_monitor.hook_failed else ''
+            title = messages[0][0]
+            detail = ' '.join(item[1] for item in messages)
+            if len(messages) > 1:
+                detail += ' ' + messages[1][0]
+            if camera_failed:
+                detail += ' 자동 재연결 3회 후에는 카메라 다시 연결 버튼을 누르세요.'
+            if previous:
+                detail += ' · ' + previous
         self.status.set(title)
         self.detail.set(detail)
 

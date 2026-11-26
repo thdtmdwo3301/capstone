@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import time
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from review_loader import SnapshotLoader
 from config import Config
 from reviewer_data import (DECISIONS, STATE_NAMES, LogSnapshot, decision_history,
                            elapsed_text, event_name, read_snapshot, save_decision)
@@ -42,6 +44,12 @@ class ReviewerApp:
         self.snapshot: LogSnapshot | None = None
         self.review_snapshot: LogSnapshot | None = None
         self.signature = None
+        self.loader = SnapshotLoader()
+        self.read_token = 0
+        self.next_read_at = 0.0
+        self.page_end = None
+        self.visible_events = ()
+        self.table_session = None
         self.pending_command: Path | None = None
         self.last_alert_id = None
         self.closed = False
@@ -71,7 +79,7 @@ class ReviewerApp:
         if not self.seat_label:
             ttk.Button(toolbar, text='이전 CSV 열기', command=self._choose_file).pack(side='left', padx=6)
         ttk.Checkbutton(toolbar, text='1초마다 갱신', variable=self.follow).pack(side='left', padx=8)
-        ttk.Button(toolbar, text='새로고침', command=lambda: self._refresh(True)).pack(side='left')
+        ttk.Button(toolbar, text='새로고침', command=self._request_refresh).pack(side='left')
         ttk.Button(toolbar, text='새 사건까지 검토 범위에 포함', command=self._include_latest).pack(side='left', padx=8)
         self.scope_notice = tk.StringVar(master=self.root, value='검토 범위 준비 중')
         ttk.Label(outer, textvariable=self.scope_notice, foreground='#175a86', wraplength=1150).pack(anchor='w', pady=4)
@@ -107,7 +115,14 @@ class ReviewerApp:
         selector = ttk.Combobox(filters, state='readonly', width=16, textvariable=self.filter,
                                 values=('검토 이벤트', '점수 가산 이벤트', '전체 기록'))
         selector.pack(side='right')
-        selector.bind('<<ComboboxSelected>>', lambda _: self._fill_events())
+        selector.bind('<<ComboboxSelected>>', lambda _: self._latest_page())
+        navigation = ttk.Frame(left)
+        navigation.pack(fill='x', pady=(0, 5))
+        self.page_label = ttk.Label(navigation, text='')
+        self.page_label.pack(side='left')
+        self.older_button = ttk.Button(navigation, text='이전 300건', command=self._older_page)
+        self.older_button.pack(side='right')
+        ttk.Button(navigation, text='최신 300건', command=self._latest_page).pack(side='right', padx=5)
         table_frame = ttk.Frame(left)
         table_frame.pack(fill='both', expand=True)
         columns = ('time', 'event', 'value', 'duration', 'contribution', 'risk', 'cumulative')
@@ -199,7 +214,8 @@ class ReviewerApp:
         self.examinee.set('')
         self.decision.set('판단 보류')
         self.follow.set(self.path == self.live_path)
-        self._refresh(True)
+        self.page_end = None
+        self._request_refresh()
 
     def _include_latest(self):
         if self.pending_command or self.snapshot is None:
@@ -215,13 +231,24 @@ class ReviewerApp:
         self.scope_notice.set(f'이번 검토: 사건 순번 1–{cut.through_sequence}, C={cut.cumulative:.2f}까지 고정 | '
                               f'검토 중 추가된 누적분 {max(0, live.cumulative-cut.cumulative):.2f}점은 미포함')
 
-    def _refresh(self, force=False):
+    def _request_refresh(self):
+        # Invalidate any read of an old file or earlier manual refresh.
+        self.read_token += 1
+        self.next_read_at = 0.0
+        self.signature = None
+
+    def _refresh(self, force=False, loaded=None):
         try:
-            stat = self.path.stat() if self.path.exists() else None
-            signature = (str(self.path), stat.st_size, stat.st_mtime_ns) if stat else (str(self.path), None)
-            if not force and signature == self.signature:
-                return
-            incoming = read_snapshot(self.path)
+            if loaded is None:
+                # Explicit synchronous API for tests/tools. UI reads use the worker.
+                self.read_token += 1
+                stat = self.path.stat() if self.path.exists() else None
+                signature = (str(self.path), stat.st_size, stat.st_mtime_ns) if stat else (str(self.path), None)
+                if not force and signature == self.signature:
+                    return
+                incoming = read_snapshot(self.path)
+            else:
+                signature, incoming = loaded
             if self.snapshot and incoming.session_id != self.snapshot.session_id:
                 if self.reason.get('1.0', 'end-1c').strip():
                     archives = sorted((self.live_path.parent / 'sessions').glob(f'{self.snapshot.session_id}_*.csv'))
@@ -233,6 +260,7 @@ class ReviewerApp:
                     self.notice.set('새 세션이 시작됐습니다. 작성 중인 검토는 유지했습니다. 완료 후 현재 세션 보기를 누르세요.')
                     self.path_label.configure(text=f'검토 보류 중: {self.path}')
                     return
+                self.page_end = None
                 self.examinee.set('')
                 self.decision.set('판단 보류')
                 self.tree.selection_remove(self.tree.selection())
@@ -266,26 +294,54 @@ class ReviewerApp:
         except (OSError, ValueError, UnicodeError) as error:
             self.notice.set(f'로그 읽기 대기: {error}')
 
+    def _latest_page(self):
+        self.page_end = None
+        self._fill_events()
+
+    def _older_page(self):
+        if self.visible_events:
+            self.page_end = self.visible_events[-1].index - 1
+            self._fill_events()
+
     def _fill_events(self):
-        selected = self.tree.selection()
-        view = self.tree.yview()
-        self.tree.delete(*self.tree.get_children())
         if not self.snapshot:
+            self.tree.delete(*self.tree.get_children())
             return
         events = self.snapshot.events
-        if self.filter.get() == '검토 이벤트':
+        mode = self.filter.get()
+        if mode == '검토 이벤트':
             events = tuple(e for e in events if e.needs_review)
-        elif self.filter.get() == '점수 가산 이벤트':
+        elif mode == '점수 가산 이벤트':
             events = tuple(e for e in events if e.contribution > 0)
-        for event in reversed(events):
-            row = event.row
-            self.tree.insert('', 'end', iid=str(event.index), values=(elapsed_text(event.elapsed), ('[미포함] ' if self.review_snapshot and event.index > len(self.review_snapshot.events) else '') + event_name(event.kind),
-                             row['Value'][:32], f"{float(row['DurationSec']):.1f}", f'{event.contribution:.2f}',
-                             f'{event.score:.1f}', f'{event.cumulative:.1f}'), tags=(row['RiskState'],))
-        keep = [item for item in selected if self.tree.exists(item)]
-        if keep:
-            self.tree.selection_set(keep)
-        self.tree.yview_moveto(view[0] if keep and view else 0)
+        total = len(events)
+        if self.page_end is not None:
+            events = tuple(e for e in events if e.index <= self.page_end)
+        self.visible_events = tuple(reversed(events[-300:]))
+        self.page_label.configure(text=f'전체 {total:,}건 · 이 페이지 {len(self.visible_events)}건')
+        self.older_button.configure(state='normal' if len(events) > 300 else 'disabled')
+        if self.table_session != self.snapshot.session_id:
+            self.tree.delete(*self.tree.get_children())
+            self.table_session = self.snapshot.session_id
+        wanted = {str(e.index) for e in self.visible_events}
+        remove = [iid for iid in self.tree.get_children() if iid not in wanted]
+        if remove:
+            self.tree.delete(*remove)
+        # Keep unchanged rows and selections: a 1 Hz status append should not
+        # rebuild thousands of widgets or move the row being inspected.
+        for position, event in enumerate(self.visible_events):
+            row, iid = event.row, str(event.index)
+            values = (elapsed_text(event.elapsed),
+                      ('[미포함] ' if self.review_snapshot and event.index > len(self.review_snapshot.events) else '') + event_name(event.kind),
+                      row['Value'][:32], f"{float(row['DurationSec']):.1f}", f'{event.contribution:.2f}',
+                      f'{event.score:.1f}', f'{event.cumulative:.1f}')
+            tags = (row['RiskState'],)
+            if not self.tree.exists(iid):
+                self.tree.insert('', position, iid=iid, values=values, tags=tags)
+            else:
+                if tuple(map(str, self.tree.item(iid, 'values'))) != values or self.tree.item(iid, 'tags') != tags:
+                    self.tree.item(iid, values=values, tags=tags)
+                if self.tree.index(iid) != position:
+                    self.tree.move(iid, '', position)
         self._show_event()
 
     def _show_event(self):
@@ -339,8 +395,18 @@ class ReviewerApp:
             self.poll_id = None
         if self.closed:
             return
-        if self.follow.get() or self.snapshot is None:
-            self._refresh()
+        result = self.loader.take()
+        if result is not None:
+            token, signature, incoming, error = result
+            if token == self.read_token:
+                if error:
+                    self.notice.set('로그 읽기 대기: ' + error)
+                elif incoming is not None:
+                    self._refresh(loaded=(signature, incoming))
+        now = time.monotonic()
+        if (self.follow.get() or self.snapshot is None or self.signature is None) and now >= self.next_read_at:
+            if self.loader.request(self.path, self.read_token, self.signature):
+                self.next_read_at = now + 1.0
         if self.pending_command:
             status, message = command_status(self.pending_command)
             self.command_notice.set(message)
@@ -348,7 +414,7 @@ class ReviewerApp:
                 self.pending_command = None
                 if status == 'completed':
                     self.command_notice.set(message + ' 다음 사건은 검토 범위 포함 버튼으로 확인하세요.')
-        self.poll_id = self.root.after(1000, self._poll)
+        self.poll_id = self.root.after(100, self._poll)
 
     def close(self):
         if self.closed:

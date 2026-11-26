@@ -556,6 +556,15 @@ class VisionMonitor:
             head_duration_sec=head_duration,
         )
 
+    def suspend(self) -> None:
+        """Do not count camera downtime as sustained visual behavior."""
+        self.tracker = SustainedEventTracker()
+        self.smoother.reset()
+        self.previous_center = None
+        self.missing_frames = 0
+        if not self.calibrator.ready:
+            self.calibrator.reset('CAMERA INTERRUPTED')
+
     def reset_calibration(self, reason: str = "MANUAL RECALIBRATION") -> None:
         self.calibrator.reset(reason)
         self.smoother.reset()

@@ -32,6 +32,9 @@ EVENT_NAMES = {
     'REVIEW_REQUESTED': '감독관 호출', 'REVIEW_COMPLETED': '검토 완료',
     'REVIEW_DEFERRED': '판단 보류', 'SCORE_STATUS': '점수 현황',
     'PROCTOR_DECISION': '감독관 조치',
+    'VIDEO_STATUS': '영상 감시 상태',
+    'CAMERA_READ_FAILED': '카메라 수신 장애', 'CAMERA_RECOVERED': '카메라 수신 복구',
+    'REVIEW_WINDOW_FAILED': '감독관 창 실행 실패', 'REVIEW_WINDOW_RECOVERED': '감독관 창 실행 복구',
     'SUPERVISOR_CONNECTED': '감독관 PC 연결',
     'SUPERVISOR_DISCONNECTED': '감독관 PC 연결 끊김',
     'CONTROL_PANEL_FOCUS_ENTER': '운용 상태창 조작 시작',
@@ -88,6 +91,9 @@ class LogEvent:
     @property
     def needs_review(self) -> bool:
         return self.contribution > 0 or self.kind in {
+            'VIDEO_STATUS', 'CAMERA_READ_FAILED', 'CAMERA_RECOVERED',
+            'FACE_TOO_SMALL', 'POSE_UNAVAILABLE', 'FACE_TOO_SMALL_END', 'POSE_UNAVAILABLE_END',
+            'REVIEW_WINDOW_FAILED', 'REVIEW_WINDOW_RECOVERED',
             'STATE_CHANGE', 'SUSTAINED_LEVEL', 'KEYBOARD_HOOK_FAILED', 'KEYBOARD_HOOK_STOPPED',
             'REVIEW_REQUESTED', 'REVIEW_COMPLETED', 'REVIEW_DEFERRED', 'RISK_LIMIT_REACHED', 'EXAM_APP_STOPPED', 'EXAM_APP_STOP_FAILED', 'PROCTOR_DECISION'
         }

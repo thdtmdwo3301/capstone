@@ -122,7 +122,7 @@ class SessionTests(unittest.TestCase):
         import main as app
         from typing_setup import TypingReference
         log = self.root / f'main-{weight}.csv'
-        cfg = replace(Config(), log_path=log)
+        cfg = replace(Config(), log_path=log, use_webcam=False)
         profile = ExamProfile('demo', '시험 앱', sys.executable, working_directory=str(self.root))
         frames = iter([(True, np.zeros((480, 640, 3), dtype=np.uint8)), (False, None)])
         cap = MagicMock(); cap.isOpened.return_value = True; cap.get.return_value = 30

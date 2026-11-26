@@ -41,6 +41,8 @@ class ReviewSession:
         self.engine, self.logger, self.controller, self.opener = engine, logger, controller, opener
         self.process = None
         self.opened_generation = 0
+        self.open_failed = False
+        self.next_open_attempt = 0.0
         self.last_status = -float('inf')
         self.operator_was_active = False
         self.remote_active = lambda: False
@@ -54,15 +56,29 @@ class ReviewSession:
         return bool(self.process is not None and self.process.poll() is None
                     and foreground_details()[2] == self.process.pid)
 
-    def open_window(self):
-        """Explicit reopening shares the same tracked proctor process."""
+    def open_window(self, now=None):
+        """A failed launch is retryable; a successfully closed window is not."""
+        now = time.monotonic() if now is None else now
+        self.next_open_attempt = now + 5.0
         if self.process is not None and self.process.poll() is None:
             _restore_review_window(self.process.pid)
-            return True
-        self.process = self.opener(self.logger.session_path, control_log_path=self.logger.path)
+        else:
+            try:
+                self.process = self.opener(self.logger.session_path, control_log_path=self.logger.path)
+            except OSError:
+                self.process = None
         if self.process is None:
-            self.log('REVIEW_WINDOW_FAILED', context='확인 대기 유지; reviewer.cmd로 수동 열기')
+            if not self.open_failed:
+                self.log('REVIEW_WINDOW_FAILED', context='확인 대기 유지; 5초 간격 재시도')
+            self.open_failed = True
+            self.opened_generation = 0
             return False
+        if self.open_failed:
+            self.log('REVIEW_WINDOW_RECOVERED', context='감독관 창 실행 성공; 검토 완료 아님')
+        self.open_failed = False
+        self.next_open_attempt = 0.0
+        if self.engine.review_pending:
+            self.opened_generation = self.engine.review_generation
         return True
 
     def tick(self, now):
@@ -77,8 +93,8 @@ class ReviewSession:
                      threshold=engine.config.review_threshold, cumulative=engine.total_points,
                      reviewed=engine.reviewed_points, through=engine.reviewed_sequence)
         if engine.review_pending and self.opened_generation != engine.review_generation and not self.remote_active():
-            self.opened_generation = engine.review_generation
-            self.open_window()
+            if now >= self.next_open_attempt:
+                self.open_window(now)
         if now - self.last_status >= 1.0:
             self.last_status = now
             self.log('SCORE_STATUS')

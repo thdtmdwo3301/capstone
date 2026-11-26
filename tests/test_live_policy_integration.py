@@ -97,7 +97,7 @@ class LivePolicyIntegrationTests(unittest.TestCase):
                 if display_mode=='operation':
                     self.assertEqual(panel_factory.call_count,2 if restart else 1)
                     self.assertGreaterEqual(panel.update_status.call_count,4)
-                    updates = panel.update_status.call_args_list
+                    updates = [c for c in panel.update_status.call_args_list if c.kwargs['frame'] is not None]
                     self.assertFalse(updates[0].args[0].calibration_ready)
                     self.assertTrue(updates[1].args[0].calibration_ready)
                     self.assertTrue(updates[2].args[0].calibration_ready)
