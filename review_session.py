@@ -2,11 +2,38 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import subprocess
 
 from models import RiskEvent
 from activity_monitor import foreground_details
+
+
+def _restore_review_window(pid):
+    """Restore only a window owned by our live reviewer process (Windows)."""
+    if os.name != 'nt':
+        return
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
+
+    @callback_type
+    def visit(hwnd, _param):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd):
+            user32.ShowWindowAsync(hwnd, 9)  # SW_RESTORE, including minimized windows
+            user32.SetForegroundWindow(hwnd)
+            return False
+        return True
+    user32.EnumWindows(visit, 0)
 
 
 class ReviewSession:
@@ -16,6 +43,7 @@ class ReviewSession:
         self.opened_generation = 0
         self.last_status = -float('inf')
         self.operator_was_active = False
+        self.remote_active = lambda: False
 
     def log(self, kind, value='', **context):
         self.logger.write(RiskEvent(time.monotonic(), 'system', kind, 0, value=value,
@@ -25,6 +53,17 @@ class ReviewSession:
     def operator_active(self):
         return bool(self.process is not None and self.process.poll() is None
                     and foreground_details()[2] == self.process.pid)
+
+    def open_window(self):
+        """Explicit reopening shares the same tracked proctor process."""
+        if self.process is not None and self.process.poll() is None:
+            _restore_review_window(self.process.pid)
+            return True
+        self.process = self.opener(self.logger.session_path, control_log_path=self.logger.path)
+        if self.process is None:
+            self.log('REVIEW_WINDOW_FAILED', context='확인 대기 유지; reviewer.cmd로 수동 열기')
+            return False
+        return True
 
     def tick(self, now):
         engine = self.engine
@@ -37,12 +76,9 @@ class ReviewSession:
             self.log('REVIEW_REQUESTED', str(engine.review_generation),
                      threshold=engine.config.review_threshold, cumulative=engine.total_points,
                      reviewed=engine.reviewed_points, through=engine.reviewed_sequence)
-        if engine.review_pending and self.opened_generation != engine.review_generation:
+        if engine.review_pending and self.opened_generation != engine.review_generation and not self.remote_active():
             self.opened_generation = engine.review_generation
-            if self.process is None or self.process.poll() is not None:
-                self.process = self.opener(self.logger.session_path, control_log_path=self.logger.path)
-                if self.process is None:
-                    self.log('REVIEW_WINDOW_FAILED', context='확인 대기 유지; reviewer.cmd로 수동 열기')
+            self.open_window()
         if now - self.last_status >= 1.0:
             self.last_status = now
             self.log('SCORE_STATUS')

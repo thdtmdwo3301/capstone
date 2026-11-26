@@ -26,14 +26,16 @@ from review_session import ReviewSession
 from ui import WINDOW_TITLE, render
 from vision_monitor import VisionMonitor
 from typing_setup import run_typing_setup
-from exam_profiles import ExamProfile, choose_profile
+from exam_profiles import ExamProfile, choose_launch
+from operation_panel import OperationPanel
+from proctor_link import FrameSender
 from exam_process import ExamApplication
 from session_lock import SessionLock
 
 
 def _ignore_console_ctrl_c(_signum, _frame) -> None:
     """Keep Ctrl+C as a monitored shortcut instead of a termination signal."""
-    print("\nCtrl+C 감지 - 프로그램은 종료되지 않습니다. 종료는 ESC를 사용하세요.")
+    print("\nCtrl+C 감지 - 프로그램은 종료되지 않습니다. 전시 모드는 ESC, 실제 운용 모드는 상태창의 종료 버튼을 사용하세요.")
 
 
 def _add_and_log(engine: RiskEngine, logger: EventLogger, event: RiskEvent,
@@ -78,6 +80,7 @@ def _window_closed() -> bool:
 def _runtime_settings(config: Config) -> str:
     return (
         f"mode={'TEST' if config.test_mode else 'NORMAL'},"
+        f"display={config.display_mode},"
         f"scoring=dual,R_window={config.score_window_sec},R_half_life={config.score_half_life_sec},review_at={config.review_threshold},"
         f"head_left={config.head_left_yaw_threshold:g},"
         f"head_right={config.head_right_yaw_threshold:g},"
@@ -101,9 +104,25 @@ def _open_reviewer(log_path: Path, *, control_log_path: Path):
         return None
 
 
-def main(profile: ExamProfile | None = None):
+def _reset_calibration(vision_monitor, engine, logger):
+    vision_monitor.reset_calibration()
+    engine.set_active_visual(set())
+    engine.set_sustained({
+        kind: duration for kind, duration in engine.sustained_durations.items()
+        if kind == "WINDOW_FOCUS_LOST"
+    })
+    logger.write(RiskEvent(
+        time.monotonic(), "system", "CALIBRATION_MANUAL_RESET", 0.0,
+        context="사용자가 얼굴 재보정 시작",
+    ), engine.score, engine.state)
+    print("재캘리브레이션 시작 - 정면을 보고 움직이지 마세요.")
+
+
+def main(profile: ExamProfile | None = None, display_mode: str | None = None, connection=None):
     signal.signal(signal.SIGINT, _ignore_console_ctrl_c)
     config = Config()
+    if display_mode is not None:
+        config = replace(config, display_mode=display_mode)
     if profile:
         config = replace(config, exam_window_keywords=profile.window_keywords or ('capstone exam',))
     runtime_settings = _runtime_settings(config)
@@ -129,13 +148,20 @@ def main(profile: ExamProfile | None = None):
     keyboard_monitor.set_typing_reference(typing_reference)
     window_monitor = WindowActivityMonitor(event_queue, stop_event, config)
     clipboard_monitor = ClipboardChangeMonitor(event_queue, stop_event, config)
-    keyboard_monitor.operator_active = review.operator_active
-    window_monitor.operator_active = review.operator_active
+    control_panel = None
+    control_was_active = False
+    def operator_active():
+        return review.operator_active() or bool(control_panel is not None and control_panel.is_foreground())
+    keyboard_monitor.operator_active = operator_active
+    window_monitor.operator_active = operator_active
     exit_monitor = ExitMonitor(stop_event, keyboard_monitor)
     vision_monitor: VisionMonitor | None = None
     cap = None
+    preview_created = False
     target = None
     stop_error = None
+    remote_sender = None
+    remote_was_connected = False
     session_dir = config.log_path.parent / 'exam_runs' / session_id
 
     logger.write(RiskEvent(
@@ -158,7 +184,9 @@ def main(profile: ExamProfile | None = None):
         delay = 1 if config.use_webcam else max(1, int(1000 / fps))
         frame_count, last_timestamp_ms = 0, -1
 
-        cv2.namedWindow(WINDOW_TITLE, cv2.WINDOW_NORMAL)
+        if config.show_monitor_window:
+            cv2.namedWindow(WINDOW_TITLE, cv2.WINDOW_NORMAL)
+            preview_created = True
         if profile:
             session_dir.mkdir(parents=True, exist_ok=False)
             (session_dir / 'profile.json').write_text(json.dumps(asdict(profile), ensure_ascii=False, indent=2), encoding='utf-8')
@@ -167,6 +195,14 @@ def main(profile: ExamProfile | None = None):
             logger.write(RiskEvent(time.monotonic(), 'system', 'EXAM_APP_STARTED', 0,
                                   value=profile.name, context=f'pid={pid},session_id={session_id}'), engine.score, engine.state)
             window_monitor.foreground_predicate = target.foreground_allowed
+        if not config.show_monitor_window:
+            control_panel = OperationPanel(stop_event, open_review=review.open_window,
+                                           profile_name=profile.name if profile else "감시 전용")
+        if connection is not None and connection.enabled:
+            remote_sender = FrameSender(connection, logger)
+            review_control.remote_sender = remote_sender
+            review.remote_active = lambda: remote_sender.connected
+            remote_sender.start()
         keyboard_monitor.start()
         window_monitor.start()
         clipboard_monitor.start()
@@ -174,9 +210,27 @@ def main(profile: ExamProfile | None = None):
         print("정면을 바라보며 얼굴 캘리브레이션을 진행해 주세요.")
         print("타이핑은 공통 기준과 시작 문구 측정을 보조로 사용합니다. 단독 이상은 점수에 반영하지 않습니다.")
         print("점수는 누적됩니다. 미검토 누적점수가 기준에 도달하면 감독관 확인창이 열립니다. 시험과 감시는 계속됩니다.")
-        print("종료: 단독 ESC 또는 감시 창의 X 버튼. 감시 종료 시 시험 앱도 닫힙니다.")
+        if config.show_monitor_window:
+            print("전시 모드: 영상 표시. 종료는 단독 ESC 또는 감시 창 X입니다.")
+        else:
+            print("실제 운용 모드: 보정 중에만 영상 표시. 완료 후 영상은 자동으로 닫히며 감시는 계속됩니다.")
+        print("감시 종료 시 이번 세션의 시험 앱도 닫힙니다.")
 
         while cap.isOpened() and not stop_event.is_set():
+            if control_panel is not None:
+                control_panel.pump()
+                if stop_event.is_set():
+                    end_reason = 'CONTROL_PANEL_STOP'
+                    break
+                if control_panel.take_reset_request():
+                    _reset_calibration(vision_monitor, engine, logger)
+                control_active = control_panel.is_foreground()
+                if control_active != control_was_active:
+                    control_was_active = control_active
+                    logger.write(RiskEvent(time.monotonic(), 'system',
+                        'CONTROL_PANEL_FOCUS_ENTER' if control_active else 'CONTROL_PANEL_FOCUS_LEAVE', 0,
+                        context='운용 상태창의 입력·창 이탈 체류 시간 제외; 영상 감시는 유지'),
+                        engine.score, engine.state)
             if target is not None and not target.alive():
                 end_reason = 'EXAM_APP_EXITED'
                 logger.write(RiskEvent(time.monotonic(), 'system', 'EXAM_APP_EXITED', 0,
@@ -234,31 +288,35 @@ def main(profile: ExamProfile | None = None):
                 ), engine.score, engine.state)
 
             review.tick(now)
+            if remote_sender is not None:
+                remote_sender.submit(frame)
+                connected = remote_sender.connected
+                if connected != remote_was_connected:
+                    remote_was_connected = connected
+                    logger.write(RiskEvent(now, 'system',
+                        'SUPERVISOR_CONNECTED' if connected else 'SUPERVISOR_DISCONNECTED', 0,
+                        context=f'seat={connection.seat}; local detection and logs continue'), engine.score, engine.state)
+                keyboard_monitor.supervisor_connected = remote_sender.connected
+                keyboard_monitor.supervisor_status = remote_sender.status
+                if control_panel is not None:
+                    control_panel.set_connection_status(remote_sender.status)
 
-            render(
-                frame, vision, engine, keyboard_monitor, window_monitor,
-                recent_events, now, config,
-            )
-            cv2.imshow(WINDOW_TITLE, frame)
-            key_code = cv2.waitKey(delay) & 0xFF
-            if _window_closed():
-                stop_event.set()
-                break
-            # KeyboardMonitor handles unmodified ESC globally. OpenCV's
-            # key code alone cannot distinguish ESC from Ctrl+Shift+ESC.
-            if key_code in (ord("r"), ord("R")):
-                vision_monitor.reset_calibration()
-                engine.set_active_visual(set())
-                engine.set_sustained({
-                    kind: duration for kind, duration in engine.sustained_durations.items()
-                    if kind == "WINDOW_FOCUS_LOST"
-                })
-                logger.write(RiskEvent(
-                    time.monotonic(), "system", "CALIBRATION_MANUAL_RESET", 0.0,
-                    context="사용자가 R 키로 재캘리브레이션 시작",
-                ), engine.score, engine.state)
-                print("재캘리브레이션 시작 - 정면을 보고 움직이지 마세요.")
-            # q deliberately has no special behavior.
+            if config.show_monitor_window:
+                render(frame, vision, engine, keyboard_monitor, window_monitor,
+                       recent_events, now, config)
+                cv2.imshow(WINDOW_TITLE, frame)
+                key_code = cv2.waitKey(delay) & 0xFF
+                if _window_closed():
+                    stop_event.set()
+                    break
+                # The keyboard monitor retains the modified-ESC guard.
+                if key_code in (ord("r"), ord("R")):
+                    _reset_calibration(vision_monitor, engine, logger)
+            else:
+                control_panel.update_status(vision, engine, keyboard_monitor, frame=frame)
+                # Tk shows only the calibration preview; analysis/transmission keep running.
+                stop_event.wait(delay / 1000.0)
+
     finally:
         stop_event.set()
         exit_monitor.join()
@@ -269,7 +327,10 @@ def main(profile: ExamProfile | None = None):
             cap.release()
         if vision_monitor is not None:
             vision_monitor.close()
-        cv2.destroyAllWindows()
+        if preview_created:
+            cv2.destroyAllWindows()
+        if control_panel is not None:
+            control_panel.close()
         _drain_events(event_queue, engine, logger, recent_events)
         engine.refresh(time.monotonic())
         failed = sys.exc_info()[0] is not None
@@ -290,6 +351,8 @@ def main(profile: ExamProfile | None = None):
         if failed:
             logger.write(RiskEvent(time.monotonic(), 'system', 'SESSION_END', 0,
                                   value='ERROR', context=f'session_id={session_id}'), engine.score, engine.state)
+        if failed and remote_sender is not None:
+            remote_sender.close()
         if failed and control_command is not None:
             review_control.complete(control_command, "error", "모니터링 종료 중 오류가 발생했습니다. 실행 로그를 확인하세요.")
     logger.write(RiskEvent(time.monotonic(), 'system', 'SESSION_END', 0,
@@ -299,27 +362,37 @@ def main(profile: ExamProfile | None = None):
     if control_command is not None:
         if stop_error:
             review_control.complete(control_command, 'error', '시험 앱 종료 확인 실패: ' + stop_error)
+            if remote_sender is not None: remote_sender.close()
             return None
         return review_control, control_command
+    if remote_sender is not None: remote_sender.close()
     return None
 
 
-def run_application(profile: ExamProfile | None = None) -> None:
+def run_application(profile: ExamProfile | None = None, display_mode: str | None = None, connection=None) -> None:
     if profile is None:
-        profile = choose_profile()
-        if profile is None:
+        selection = choose_launch()
+        if selection is None:
             return
+        profile, display_mode = selection.profile, selection.display_mode
+        connection = selection.connection
     while True:
-        result = main(profile=profile)
+        options = {'profile': profile, 'display_mode': display_mode}
+        if connection is not None: options['connection'] = connection
+        result = main(**options)
         if result is None:
             return
         controller, command = result
         if command.action == "stop":
             controller.complete(command, message="모니터링 종료 완료. 감독관 판단과 근거를 보관했습니다.")
+            sender = getattr(controller, "remote_sender", None)
+            if sender is not None: sender.close()
             return
         if command.action != 'restart':
             raise ValueError('새 시험은 명시적인 재시험 요청으로만 시작합니다.')
         controller.complete(command, message="기존 세션 보관 및 시험 앱 종료 완료. 새 세션 시작 안내로 이동합니다.")
+        sender = getattr(controller, "remote_sender", None)
+        if sender is not None: sender.close()
 
 
 if __name__ == "__main__":

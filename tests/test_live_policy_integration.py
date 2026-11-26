@@ -24,9 +24,9 @@ from typing_setup import TypingReference
 
 @unittest.skipUnless(os.name == 'nt', 'real Windows Job ownership')
 class LivePolicyIntegrationTests(unittest.TestCase):
-    def exercise(self, restart):
+    def exercise(self, restart, display_mode='exhibition'):
         with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp); cfg=replace(Config(),log_path=root/'events.csv',review_threshold=50)
+            root=Path(tmp); cfg=replace(Config(),log_path=root/'events.csv',review_threshold=50,display_mode=display_mode)
             profile=ExamProfile('synthetic','synthetic CBT',sys.executable,
                                 ('-c','import time; time.sleep(60)'),str(root))
             outside=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'],
@@ -70,9 +70,10 @@ class LivePolicyIntegrationTests(unittest.TestCase):
                     return True,np.zeros((480,640,3),dtype=np.uint8)
                 cap.read.side_effect=read;captures.append(cap);return cap
             vision=MagicMock()
-            vision.process.side_effect=lambda *args:VisionFrameResult(events=[RiskEvent(
+            vision.process.side_effect=lambda *args:VisionFrameResult(calibration_ready=state['frame']>=2,events=[RiskEvent(
                 args[-1],'vision','HEAD_AWAY',51 if state['run']==0 and state['frame']==1 else 55 if state['run']==0 and state['frame']==2 else 0)])
             popup=MagicMock(pid=-1);popup.poll.return_value=None
+            panel=MagicMock(); panel.take_reset_request.return_value=False; panel.is_foreground.return_value=False
             try:
                 with ExitStack() as stack:
                     for name,value in [('Config',cfg),('run_typing_setup',TypingReference(300)),
@@ -83,15 +84,27 @@ class LivePolicyIntegrationTests(unittest.TestCase):
                     stack.enter_context(patch.object(app,'ExamApplication',side_effect=make_target))
                     stack.enter_context(patch.object(app,'ReviewControl',side_effect=make_control))
                     stack.enter_context(patch.object(app.cv2,'VideoCapture',side_effect=make_capture))
-                    for name in ('namedWindow','imshow','destroyAllWindows'):
-                        stack.enter_context(patch.object(app.cv2,name))
-                    stack.enter_context(patch.object(app.cv2,'waitKey',return_value=-1))
+                    for name in ('namedWindow','imshow','destroyAllWindows','getWindowProperty','waitKey'):
+                        stack.enter_context(patch.object(app.cv2,name,return_value=-1,
+                            side_effect=AssertionError('HighGUI must not run in operation mode') if display_mode=='operation' else None))
+                    panel_factory=stack.enter_context(patch.object(app,'OperationPanel',return_value=panel))
                     stack.enter_context(patch.object(app,'_window_closed',return_value=False))
                     opener=stack.enter_context(patch.object(app,'_open_reviewer',return_value=popup))
                     for name in ('render','print_summary'):
                         stack.enter_context(patch.object(app,name))
                     stack.enter_context(patch.object(app.signal,'signal'))
                     app.run_application(profile)
+                if display_mode=='operation':
+                    self.assertEqual(panel_factory.call_count,2 if restart else 1)
+                    self.assertGreaterEqual(panel.update_status.call_count,4)
+                    updates = panel.update_status.call_args_list
+                    self.assertFalse(updates[0].args[0].calibration_ready)
+                    self.assertTrue(updates[1].args[0].calibration_ready)
+                    self.assertTrue(updates[2].args[0].calibration_ready)
+                    self.assertEqual(updates[2].kwargs['frame'].shape, (480, 640, 3))
+                    self.assertEqual(panel.close.call_count,len(targets))
+                else:
+                    panel_factory.assert_not_called()
                 self.assertEqual(len(targets),2 if restart else 1)
                 self.assertEqual(len(set(sessions)),len(targets))
                 self.assertTrue(all(not target.alive() for target in targets))
@@ -118,6 +131,12 @@ class LivePolicyIntegrationTests(unittest.TestCase):
 
     def test_human_retest_starts_new_session_preserves_old_evidence_and_unrelated_app(self):
         self.exercise(True)
+
+    def test_operation_threshold_continue_realert_without_video_window(self):
+        self.exercise(False, 'operation')
+
+    def test_operation_human_retest_preserves_mode_and_archives(self):
+        self.exercise(True, 'operation')
 
 
 if __name__=='__main__':unittest.main()

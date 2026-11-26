@@ -25,6 +25,8 @@ class ExitMonitor:
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def poll(self) -> None:
+        if not self.keyboard_monitor.config.escape_exits:
+            return
         if self.keyboard_monitor.operator_active():
             self.escape_down = key_down(0x1B)
             return
@@ -48,7 +50,7 @@ class ExitMonitor:
             self.poll()
 
     def start(self) -> None:
-        if os.name == "nt":
+        if os.name == "nt" and self.keyboard_monitor.config.escape_exits:
             self.thread.start()
 
     def join(self, timeout: float = 1.0) -> None:

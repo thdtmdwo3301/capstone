@@ -12,6 +12,7 @@ from config import Config
 from reviewer_data import (DECISIONS, STATE_NAMES, LogSnapshot, decision_history,
                            elapsed_text, event_name, read_snapshot, save_decision)
 from review_control import command_status, request_control
+from ui_theme import apply_theme, header, ScrollArea
 
 
 def control_log_path_for(log_path: Path, explicit: Path | None = None) -> Path:
@@ -32,8 +33,9 @@ def control_log_path_for(log_path: Path, explicit: Path | None = None) -> Path:
 
 class ReviewerApp:
     def __init__(self, root: tk.Tk, log_path: Path, auto_review=False,
-                 control_log_path: Path | None = None):
+                 control_log_path: Path | None = None, seat_label: str = ""):
         self.root = root
+        self.seat_label = seat_label.strip()[:64]
         self.live_path = control_log_path_for(log_path, control_log_path)
         self.path = Path(log_path).resolve()
         self.review_dir = self.live_path.parent / 'reviews'
@@ -43,54 +45,42 @@ class ReviewerApp:
         self.pending_command: Path | None = None
         self.last_alert_id = None
         self.closed = False
+        self.poll_id = None
         self.auto_review = auto_review
-        self.follow = tk.BooleanVar(value=True)
-        self.filter = tk.StringVar(value='검토 이벤트')
-        self.notice = tk.StringVar(value='로그를 읽는 중입니다.')
-        self.command_notice = tk.StringVar(value='감독관의 판단을 저장하면 선택한 조치를 적용합니다.')
-        self.reviewer = tk.StringVar()
-        self.examinee = tk.StringVar()
-        self.decision = tk.StringVar(value='판단 보류')
-        self.root.title('캡스톤 · 감독관 확인창')
-        width = min(1280, self.root.winfo_screenwidth() - 70)
-        height = min(850, self.root.winfo_screenheight() - 110)
-        self.root.geometry(f'{width}x{height}+25+25')
-        self.root.minsize(1000, 680)
-        self.root.configure(background='#eef2f7')
-        style = ttk.Style(root)
-        style.theme_use('clam')
-        style.configure('.', font=('Malgun Gothic', 10))
-        style.configure('TFrame', background='#eef2f7')
-        style.configure('TLabel', background='#eef2f7', foreground='#18263d')
-        style.configure('Title.TLabel', font=('Malgun Gothic', 19, 'bold'))
-        style.configure('Card.TLabel', font=('Malgun Gothic', 17, 'bold'))
-        style.configure('Treeview', rowheight=29, font=('Malgun Gothic', 10))
-        style.configure('Treeview.Heading', font=('Malgun Gothic', 10, 'bold'))
-        style.configure('Action.TButton', padding=(12, 10), font=('Malgun Gothic', 11, 'bold'))
+        self.follow = tk.BooleanVar(master=self.root, value=True)
+        self.filter = tk.StringVar(master=self.root, value='검토 이벤트')
+        self.notice = tk.StringVar(master=self.root, value='로그를 읽는 중입니다.')
+        self.command_notice = tk.StringVar(master=self.root, value='감독관의 판단을 저장하면 선택한 조치를 적용합니다.')
+        self.reviewer = tk.StringVar(master=self.root, )
+        self.examinee = tk.StringVar(master=self.root, )
+        self.decision = tk.StringVar(master=self.root, value='판단 보류')
+        apply_theme(root, (self.seat_label+' · ' if self.seat_label else '')+'감독관 확인', (1280, 850), (1000, 680))
         self._build()
+        self.root.bind("<Configure>", self._fit_layout, add="+")
         self.root.protocol('WM_DELETE_WINDOW', self.close)
         self._poll()
 
     def _build(self):
         outer = ttk.Frame(self.root, padding=18)
         outer.pack(fill='both', expand=True)
-        ttk.Label(outer, text='감독관 확인창', style='Title.TLabel').pack(anchor='w')
-        ttk.Label(outer, text='기준 도달 시 확인 대기 · 시험과 감시는 계속됩니다. 점수는 부정행위 확정이나 확률이 아닙니다.').pack(anchor='w', pady=(3, 10))
+        header(outer, '감독관 검토', (self.seat_label+' · 사건 확인') if self.seat_label else '근거를 확인하고 판단해 주세요',
+               '확인 대기 중에도 시험과 감시는 계속됩니다. 점수는 부정행위 확정이나 확률이 아닙니다.')
         toolbar = ttk.Frame(outer)
         toolbar.pack(fill='x')
         ttk.Button(toolbar, text='현재 세션 보기', command=self._open_live).pack(side='left')
-        ttk.Button(toolbar, text='이전 CSV 열기', command=self._choose_file).pack(side='left', padx=6)
+        if not self.seat_label:
+            ttk.Button(toolbar, text='이전 CSV 열기', command=self._choose_file).pack(side='left', padx=6)
         ttk.Checkbutton(toolbar, text='1초마다 갱신', variable=self.follow).pack(side='left', padx=8)
         ttk.Button(toolbar, text='새로고침', command=lambda: self._refresh(True)).pack(side='left')
-        ttk.Button(toolbar, text='새 근거까지 검토 범위에 포함', command=self._include_latest).pack(side='left', padx=8)
-        self.scope_notice = tk.StringVar(value='검토 범위 준비 중')
-        ttk.Label(outer, textvariable=self.scope_notice, foreground='#175a86').pack(anchor='w', pady=4)
+        ttk.Button(toolbar, text='새 사건까지 검토 범위에 포함', command=self._include_latest).pack(side='left', padx=8)
+        self.scope_notice = tk.StringVar(master=self.root, value='검토 범위 준비 중')
+        ttk.Label(outer, textvariable=self.scope_notice, foreground='#175a86', wraplength=1150).pack(anchor='w', pady=4)
         self.path_label = ttk.Label(outer, text='', wraplength=1180)
         self.path_label.pack(anchor='w', pady=(7, 8))
         cards = ttk.Frame(outer)
         cards.pack(fill='x', pady=(0, 8))
         self.cards = []
-        for title in ('현재 위험도 R', '세션 누적 C', '미검토 C − B / 기준 T', '검토 상태 · 완료 B'):
+        for title in ('현재 위험도', '누적 기록 점수', '미검토 점수 / 호출 기준', '검토 상태'):
             card = ttk.LabelFrame(cards, text=title, padding=9)
             card.pack(side='left', fill='x', expand=True, padx=(0, 8))
             label = ttk.Label(card, text='—', style='Card.TLabel')
@@ -108,11 +98,9 @@ class ReviewerApp:
         history_panel = ttk.Frame(review_tabs, padding=6)
         review_tabs.add(decision_panel, text='감독관 판단')
         review_tabs.add(history_panel, text='판단 이력')
-        right = decision_panel
-        self.chart = tk.Canvas(left, height=110, background='white', highlightthickness=0)
-        self.chart.pack(fill='x')
-        self.chart.bind('<Configure>', lambda _: self._draw_chart())
-        ttk.Label(left, text='파랑 R · 주황 C · 세로축 자동 조정. 기록 시점 값이며 정확도·확률이 아닙니다.', font=('Malgun Gothic', 9)).pack(anchor='w', pady=(3, 6))
+        decision_scroll = ScrollArea(decision_panel)
+        decision_scroll.pack(fill='both', expand=True)
+        right = decision_scroll.body
         filters = ttk.Frame(left)
         filters.pack(fill='x', pady=(0, 6))
         ttk.Label(filters, text='사건 목록').pack(side='left')
@@ -128,17 +116,27 @@ class ReviewerApp:
             self.tree.heading(key, text=label)
             self.tree.column(key, width=width, minwidth=50, stretch=key == 'event')
         scroll = ttk.Scrollbar(table_frame, orient='vertical', command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scroll.set)
-        self.tree.pack(side='left', fill='both', expand=True)
-        scroll.pack(side='right', fill='y')
+        horizontal = ttk.Scrollbar(table_frame, orient='horizontal', command=self.tree.xview)
+        self.tree.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
+        table_frame.rowconfigure(0, weight=1)
+        table_frame.columnconfigure(0, weight=1)
+        self.tree.grid(row=0, column=0, sticky='nsew')
+        scroll.grid(row=0, column=1, sticky='ns')
+        horizontal.grid(row=1, column=0, sticky='ew')
         self.tree.tag_configure('SUSPICIOUS', background='#ffe4e6')
         self.tree.tag_configure('REVIEW_REQUIRED', background='#ffd5d9')
         self.tree.tag_configure('WATCH', background='#fff2d6')
         self.tree.bind('<<TreeviewSelect>>', lambda _: self._show_event())
-        ttk.Label(left, text='선택 사건의 근거 · Ctrl/Shift로 여러 사건을 선택할 수 있습니다.').pack(anchor='w', pady=(9, 4))
-        self.details = tk.Text(left, width=60, height=6, wrap='word', font=('Malgun Gothic', 10), relief='flat', padx=9, pady=7)
-        self.details.pack(fill='x')
-        self.details.configure(state='disabled')
+        detail_panel = ttk.Frame(left)
+        detail_panel.pack(side='bottom', fill='x', before=filters)
+        ttk.Label(detail_panel, text='선택 사건의 근거 · Ctrl/Shift로 여러 사건 선택', style='Muted.TLabel').pack(anchor='w', pady=(6, 4))
+        details_body = ttk.Frame(detail_panel)
+        details_body.pack(fill='x')
+        self.details = tk.Text(details_body, width=60, height=4, wrap='word', font=('Malgun Gothic', 10), relief='flat', padx=9, pady=7)
+        detail_scroll = ttk.Scrollbar(details_body, orient='vertical', command=self.details.yview)
+        self.details.configure(yscrollcommand=detail_scroll.set, state='disabled')
+        detail_scroll.pack(side='right', fill='y')
+        self.details.pack(side='left', fill='x', expand=True)
         ttk.Label(right, text='감독관 판단', font=('Malgun Gothic', 13, 'bold')).pack(anchor='w')
         for label, variable in (('감독관 이름', self.reviewer), ('응시자·시험 식별 (선택)', self.examinee)):
             ttk.Label(right, text=label).pack(anchor='w', pady=(6, 2))
@@ -149,13 +147,24 @@ class ReviewerApp:
         self.reason = tk.Text(right, width=32, height=4, wrap='word', font=('Malgun Gothic', 10), relief='flat', padx=7, pady=6)
         self.reason.pack(fill='x')
         ttk.Label(right, text='재시험: 같은 환경에서 새 세션을 0점으로 시작\n중단·퇴장: 판단을 기록하고 종료\n계속 응시: 고정된 검토 범위만 완료\n창 닫기·새로고침: 검토 완료 아님', wraplength=310, font=('Malgun Gothic', 9)).pack(anchor='w', pady=8)
-        self.save_button = ttk.Button(right, text='판단 저장 · 조치 적용', style='Action.TButton', command=self._save)
+        decision_actions = ttk.Frame(decision_panel)
+        decision_actions.pack(side='bottom', fill='x', before=decision_scroll)
+        self.save_button = ttk.Button(decision_actions, text='판단 저장 · 조치 적용', style='Action.TButton', command=self._save)
         self.save_button.pack(fill='x')
-        ttk.Label(right, textvariable=self.command_notice, wraplength=285, foreground='#175a86').pack(anchor='w', pady=8)
+        ttk.Label(decision_actions, textvariable=self.command_notice, wraplength=285, foreground='#175a86').pack(anchor='w', pady=8)
         ttk.Label(history_panel, text='이 세션의 판단 이력', font=('Malgun Gothic', 11, 'bold')).pack(anchor='w', pady=(9, 4))
         self.history = tk.Text(history_panel, width=32, height=4, wrap='word', font=('Malgun Gothic', 9), relief='flat', padx=7, pady=6)
-        self.history.pack(fill='both', expand=True)
+        history_scroll = ttk.Scrollbar(history_panel, orient='vertical', command=self.history.yview)
+        self.history.configure(yscrollcommand=history_scroll.set)
+        history_scroll.pack(side='right', fill='y')
+        self.history.pack(side='left', fill='both', expand=True)
         self.history.configure(state='disabled')
+
+    def _fit_layout(self, event):
+        if event.widget is not self.root:
+            return
+        compact = event.height < 760
+        self.details.configure(height=2 if compact else 5)
 
     @staticmethod
     def _set_text(widget, text):
@@ -231,7 +240,7 @@ class ReviewerApp:
             self.snapshot = incoming
             alerts = [e for e in incoming.events if e.kind == 'REVIEW_REQUESTED']
             alert_id = alerts[-1].row.get('EventId') if alerts else None
-            if self.last_alert_id is not None and alert_id != self.last_alert_id:
+            if alert_id is not None and alert_id != self.last_alert_id:
                 self.root.deiconify()
                 self.root.lift()
                 self.root.bell()
@@ -239,7 +248,7 @@ class ReviewerApp:
             if self.review_snapshot is None or self.review_snapshot.session_id != incoming.session_id:
                 self.review_snapshot = incoming
             self._scope_label()
-            self.path_label.configure(text=f'세션 시작: {incoming.started_at or "대기"}  |  {self.path}')
+            self.path_label.configure(text=f'세션 시작: {incoming.started_at or "대기"}  |  기록: {self.path.name}')
             latest = incoming.latest
             self.cards[0].configure(text=f'{latest.score:.1f}' if latest else '—')
             modern = latest and 'CumulativeScore' in latest.row
@@ -248,12 +257,11 @@ class ReviewerApp:
             threshold = float(latest.row['ReviewThreshold']) if modern else 100
             self.cards[2].configure(text=f'{unreviewed:.1f} / {threshold:g}' if modern else '—')
             state = '확인 대기' if modern and latest.row['ReviewPending'] == '1' else '감시 중'
-            self.cards[3].configure(text=f'{state} · B={latest.reviewed:.1f}' if modern else '이전 기록')
+            self.cards[3].configure(text=f'{state} · 완료 {latest.reviewed:.1f}' if modern else '이전 기록')
             ended = any(e.kind == 'SESSION_END' for e in incoming.events)
             label = '종료 기록 있음' if ended else '마지막 기록: ' + (latest.row['WallTime'] if latest else '없음')
             self.notice.set(f'{label}  ·  {len(incoming.events)}개 기록  {incoming.warning}' + (' · 마지막 행 기록 중' if incoming.pending else ''))
             self._fill_events()
-            self._draw_chart()
             self._history()
         except (OSError, ValueError, UnicodeError) as error:
             self.notice.set(f'로그 읽기 대기: {error}')
@@ -294,36 +302,6 @@ class ReviewerApp:
                 f"C={event.cumulative:.2f} / B={event.reviewed:.2f} / 가중치={row.get('Weight', '이전 형식')} | 보정 계수: {row['Confidence']} (부정행위 확률 아님)\n근거: {row['Context']}")
         self._set_text(self.details, text)
 
-    def _draw_chart(self):
-        self.chart.delete('all')
-        width = max(self.chart.winfo_width(), 300)
-        height = 110
-        left, right, top, bottom = 34, width - 12, 8, height - 20
-        maximum = max(100.0, max((max(e.score, e.cumulative) for e in self.snapshot.events), default=0.0)) if self.snapshot else 100.0
-        for value in (0, maximum/2, maximum):
-            y = bottom - (bottom - top) * value / maximum
-            self.chart.create_line(left, y, right, y, fill='#e5eaf1')
-            self.chart.create_text(left - 7, y, text=f'{value:g}', anchor='e', font=('Malgun Gothic', 8), fill='#68758a')
-        if not self.snapshot or not self.snapshot.events:
-            return
-        events = sorted(self.snapshot.events, key=lambda e: e.elapsed)
-        duration = max(1.0, events[-1].elapsed)
-        points = []
-        for event in events:
-            points.extend((left + (right - left) * event.elapsed / duration, bottom - (bottom - top) * event.score / maximum))
-        if len(points) >= 4:
-            self.chart.create_line(*points, fill='#2668b0', width=2)
-        else:
-            x, y = points
-            self.chart.create_oval(x - 2, y - 2, x + 2, y + 2, fill='#2668b0', outline='')
-        cumulative = []
-        for event in events:
-            cumulative.extend((left+(right-left)*event.elapsed/duration, bottom-(bottom-top)*event.cumulative/maximum))
-        if len(cumulative) >= 4:
-            self.chart.create_line(*cumulative, fill='#c76b16', width=2)
-        self.chart.create_text(left, height - 7, text='00:00', anchor='w', font=('Malgun Gothic', 8))
-        self.chart.create_text(right, height - 7, text=elapsed_text(duration), anchor='e', font=('Malgun Gothic', 8))
-
     def _history(self):
         records = decision_history(self.review_dir, self.snapshot.session_id if self.snapshot else '')
         lines = [f"{r['reviewed_at']}\n{r['reviewer']} · {r['decision']}\n{r['reason']}" for r in records]
@@ -356,6 +334,9 @@ class ReviewerApp:
             self.command_notice.set('판단과 검토한 CSV 근거를 저장했습니다.')
 
     def _poll(self):
+        if self.poll_id is not None:
+            self.root.after_cancel(self.poll_id)
+            self.poll_id = None
         if self.closed:
             return
         if self.follow.get() or self.snapshot is None:
@@ -367,10 +348,15 @@ class ReviewerApp:
                 self.pending_command = None
                 if status == 'completed':
                     self.command_notice.set(message + ' 다음 사건은 검토 범위 포함 버튼으로 확인하세요.')
-        self.root.after(1000, self._poll)
+        self.poll_id = self.root.after(1000, self._poll)
 
     def close(self):
+        if self.closed:
+            return
         self.closed = True
+        if self.poll_id is not None:
+            self.root.after_cancel(self.poll_id)
+            self.poll_id = None
         self.root.destroy()
 
 
@@ -380,9 +366,10 @@ def main():
     parser.add_argument('--control-log', type=Path,
                         help='실행 중인 감시기의 현재 CSV 경로; 검토 근거 경로와 별도로 지정')
     parser.add_argument('--auto-review', action='store_true')
+    parser.add_argument('--seat-label', default='', help='선택한 자리 표시; 해당 세션 검토에 한정')
     arguments = parser.parse_args()
     root = tk.Tk()
-    ReviewerApp(root, arguments.log, arguments.auto_review, arguments.control_log)
+    ReviewerApp(root, arguments.log, arguments.auto_review, arguments.control_log, arguments.seat_label)
     root.mainloop()
 
 

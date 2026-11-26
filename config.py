@@ -70,6 +70,7 @@ def _window_keywords() -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class Config:
+    display_mode: str = "exhibition"
     test_mode: bool = field(default_factory=lambda: _env_flag(
         "ANTI_CHEATING_TEST_MODE", False
     ))
@@ -155,6 +156,8 @@ class Config:
     event_weights: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if self.display_mode not in {"exhibition", "operation"}:
+            raise ValueError("표시 모드는 exhibition 또는 operation이어야 합니다.")
         if not self.event_weights:
             profile = _test_weights() if self.test_mode else _production_weights()
             object.__setattr__(self, "event_weights", profile)
@@ -181,6 +184,14 @@ class Config:
             object.__setattr__(self, "face_missing_repeat_sec", 12.0)
             object.__setattr__(self, "multiple_faces_min_duration", 1.5)
             object.__setattr__(self, "multiple_faces_repeat_sec", 15.0)
+
+    @property
+    def show_monitor_window(self) -> bool:
+        return self.display_mode == "exhibition"
+
+    @property
+    def escape_exits(self) -> bool:
+        return self.show_monitor_window
 
     @property
     def effective_long_idle_sec(self) -> float:

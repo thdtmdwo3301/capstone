@@ -286,6 +286,32 @@ class LiveReviewPolicyTests(unittest.TestCase):
         self.assertEqual(live.cumulative,106); self.assertEqual(live.latest.reviewed,51)
         self.assertFalse(live.warning)
 
+    def test_manual_review_open_reuses_or_reopens_tracked_process_without_acknowledging(self):
+        self.add(51); self.tick(100)
+        with patch('review_session._restore_review_window') as restore:
+            self.assertTrue(self.review.open_window())
+            restore.assert_called_once_with(self.process.pid)
+        self.opener.assert_called_once()
+        self.process.poll.return_value=0
+        replacement=MagicMock(pid=-2); replacement.poll.return_value=None
+        self.opener.return_value=replacement
+        self.assertTrue(self.review.open_window())
+        self.assertIs(self.review.process,replacement)
+        self.tick(110)
+        self.assertEqual(self.opener.call_count,2)
+        self.assertTrue(self.engine.review_pending)
+        self.assertEqual((self.engine.total_points,self.engine.reviewed_points),(51,0))
+
+    def test_connected_remote_supervisor_receives_pending_without_local_popup_and_disconnect_falls_back(self):
+        self.review.remote_active=lambda:True
+        self.add(51);self.tick(100)
+        self.opener.assert_not_called()
+        self.assertTrue(self.engine.review_pending)
+        self.review.remote_active=lambda:False
+        self.tick(101)
+        self.opener.assert_called_once()
+        self.assertEqual(self.engine.reviewed_points,0)
+
     def test_defer_preserves_pending_and_no_watermark_change(self):
         self.add(51); self.tick(100)
         self.decide(read_snapshot(self.cfg.log_path),'판단 보류')
@@ -346,13 +372,19 @@ class LiveReviewPolicyTests(unittest.TestCase):
         self.assertEqual(snapshot.session_id,logger.session_id)
         self.assertEqual(snapshot.cumulative,7)
 
-    def test_tk_review_freezes_cutoff_refresh_does_not_complete_and_graph_handles_120(self):
+    def test_simple_review_has_no_graph_preserves_cutoff_and_handles_120(self):
         import tkinter as tk
         from reviewer import ReviewerApp
         self.add(51); self.tick(100)
         root=tk.Tk(); root.withdraw()
         try:
             app=ReviewerApp(root,self.cfg.log_path)
+            root.geometry('1000x680'); root.deiconify(); root.update()
+            self.assertGreaterEqual(app.save_button.winfo_height(),30)
+            self.assertGreaterEqual(app.details.winfo_height(),45)
+            self.assertGreaterEqual(app.tree.winfo_height(),80)
+            for widget in (app.save_button, app.details):
+                self.assertLessEqual(widget.winfo_rooty()+widget.winfo_height(), root.winfo_rooty()+root.winfo_height())
             cut=app.review_snapshot
             self.add(69,110); self.tick(110)
             app._refresh(True); root.update_idletasks()
@@ -360,11 +392,7 @@ class LiveReviewPolicyTests(unittest.TestCase):
             self.assertIs(app.review_snapshot,cut)
             self.assertEqual(self.engine.reviewed_points,0)
             self.assertIn('69.00',app.scope_notice.get())
-            self.assertTrue(app.chart.find_all())
-            for item in app.chart.find_all():
-                if app.chart.type(item)=='line':
-                    ys=app.chart.coords(item)[1::2]
-                    self.assertTrue(all(0<=y<=110 for y in ys))
+            self.assertFalse(hasattr(app, 'chart'))
             app._include_latest()
             self.assertEqual(app.review_snapshot.cumulative,120)
             app.close()
@@ -374,4 +402,3 @@ class LiveReviewPolicyTests(unittest.TestCase):
 
 
 if __name__=='__main__': unittest.main()
-

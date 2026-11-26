@@ -11,6 +11,7 @@ from uuid import uuid4
 
 BASE_DIR = Path(__file__).resolve().parent
 PROFILE_PATH = BASE_DIR / 'exam_profiles.json'
+from proctor_link import ConnectionSettings, load_connection, save_connection
 
 
 @dataclass(frozen=True)
@@ -124,124 +125,212 @@ def save_profiles(profiles: list[ExamProfile], path: Path = PROFILE_PATH):
     os.replace(temporary, path)
 
 
-def choose_profile() -> ExamProfile | None:
-    import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
-    root = tk.Tk()
-    root.title('시험 환경 선택 · 캡스톤')
-    root.geometry('900x770')
-    root.minsize(780, 700)
-    panel = ttk.Frame(root, padding=20)
-    panel.pack(fill='both', expand=True)
-    ttk.Label(panel, text='시험 환경 선택', font=('Malgun Gothic', 18, 'bold')).pack(anchor='w')
-    ttk.Label(panel, text='코드 시험·CBT 등 시험 프로그램의 실행 설정을 추가하고 선택하세요.').pack(anchor='w', pady=8)
-    try:
-        profiles = load_profiles()
-    except (OSError, ValueError, TypeError) as error:
-        messagebox.showerror('시험 설정 읽기 실패', str(error), parent=root)
-        root.destroy()
-        return None
-    (BASE_DIR / 'exam_workspace').mkdir(exist_ok=True)
-    picker = ttk.Combobox(panel, state='readonly', values=[p.name for p in profiles])
-    picker.pack(fill='x')
-    form = ttk.Frame(panel)
-    form.pack(fill='both', expand=True, pady=12)
-    form.columnconfigure(1, weight=1)
-    name, executable, cwd = tk.StringVar(), tk.StringVar(), tk.StringVar()
-    kind_labels = {'generic': '일반 프로그램 · CBT', 'vscode': 'VS Code 독립 시험 창', 'ipython': 'IPython 콘솔'}
-    kind, platform = tk.StringVar(value=kind_labels['generic']), tk.StringVar(value='windows' if os.name == 'nt' else 'linux')
-    console = tk.BooleanVar()
-    fields = [('환경 이름', name), ('실행 파일', executable), ('작업 폴더', cwd)]
-    for row, (label, variable) in enumerate(fields):
-        ttk.Label(form, text=label).grid(row=row, column=0, sticky='w', padx=(0, 12), pady=6)
-        ttk.Entry(form, textvariable=variable).grid(row=row, column=1, sticky='ew')
-    def pick_exe():
-        value = filedialog.askopenfilename(parent=root, title='시험 프로그램 실행 파일')
-        if value: executable.set(value)
-    def pick_dir():
-        value = filedialog.askdirectory(parent=root, title='시험 작업 폴더')
-        if value: cwd.set(value)
-    ttk.Button(form, text='찾기', command=pick_exe).grid(row=1, column=2, padx=5)
-    ttk.Button(form, text='찾기', command=pick_dir).grid(row=2, column=2, padx=5)
-    ttk.Label(form, text='운영체제').grid(row=3, column=0, sticky='w', pady=6)
-    ttk.Combobox(form, textvariable=platform, values=('windows', 'linux'), state='readonly').grid(row=3, column=1, sticky='w')
-    ttk.Label(form, text='실행 방식').grid(row=4, column=0, sticky='w', pady=6)
-    ttk.Combobox(form, textvariable=kind, values=tuple(kind_labels.values()), state='readonly', width=26).grid(row=4, column=1, sticky='w')
-    ttk.Label(form, text='Ubuntu용 설정도 보관할 수 있으며, 실행 검증은 해당 PC에서 필요합니다.').grid(row=5, column=1, sticky='w')
-    ttk.Label(form, text='실행 옵션\n한 줄에 하나').grid(row=6, column=0, sticky='nw', pady=10)
-    args = tk.Text(form, height=4, width=50, font=('Malgun Gothic', 10))
-    args.grid(row=6, column=1, columnspan=2, sticky='ew', pady=10)
-    ttk.Checkbutton(form, text='별도 콘솔 창 열기 (IPython 등)', variable=console).grid(row=7, column=1, sticky='w')
-    ttk.Label(form, text='창 제목 키워드\n선택·쉼표 구분').grid(row=8, column=0, sticky='w', pady=10)
-    keywords = tk.StringVar()
-    ttk.Entry(form, textvariable=keywords).grid(row=8, column=1, sticky='ew')
-    ttk.Label(form, text='실행한 앱의 창 제한용입니다. 외부 문제 페이지·터미널은 exam_profiles.json의 allowed_windows로 지정합니다.', wraplength=610).grid(row=9, column=1, sticky='w')
-    ttk.Label(panel, text='사건 점수 누적 → 기준 도달 시 감독관 호출, 시험과 감시는 계속\n'
-              '이 실행기로 시작한 시험 앱은 감시 종료 시에도 닫힙니다. 답안은 수시로 저장하세요.\n'
-              '기존 앱에 연결하는 실행기·웹 CBT·원격 환경은 별도 연동 검증이 필요합니다.',
-              wraplength=810).pack(anchor='w', pady=10)
-    current_id = None
-    result = None
-    note = tk.StringVar(value='프로필은 이 PC의 exam_profiles.json에 저장됩니다.')
-    def load(_=None):
-        nonlocal current_id
-        index = picker.current()
+
+@dataclass(frozen=True)
+class LaunchSelection:
+    profile: ExamProfile
+    display_mode: str = 'exhibition'
+    connection: ConnectionSettings | None = None
+
+    def __post_init__(self):
+        if self.display_mode not in {'exhibition', 'operation'}:
+            raise ValueError('전시 모드 또는 실제 운용 모드를 선택하세요.')
+
+
+class LaunchWindow:
+    def __init__(self, root):
+        import tkinter as tk
+        from tkinter import ttk
+        from ui_theme import apply_theme, header, ScrollArea
+        self.root = root
+        self.result = None
+        self.current_id = None
+        self.profiles = load_profiles()
+        self.connection_settings = load_connection()
+        (BASE_DIR / 'exam_workspace').mkdir(exist_ok=True)
+        apply_theme(root, '시작 준비', (900, 730), (720, 540))
+        outer = ttk.Frame(root, padding=22)
+        outer.pack(fill='both', expand=True)
+        header(outer, '01 / 02', '어떤 방식으로 실행할까요?',
+               '표시 방식과 시험 환경을 선택하세요. 두 모드의 감지 기준과 점수 계산은 같습니다.')
+        self.mode = tk.StringVar(master=self.root, value='exhibition')
+        self.note = tk.StringVar(master=self.root, value='설정은 이 PC에 저장됩니다.')
+        self.summary = tk.StringVar(master=self.root, )
+        self.picker = ttk.Combobox(outer, state='readonly', values=[p.name for p in self.profiles])
+        ttk.Label(outer, text='시험 프로그램', font=('Malgun Gothic', 11, 'bold')).pack(anchor='w', pady=(0, 5))
+        self.picker.pack(fill='x', pady=(0, 12))
+        self.tabs = ttk.Notebook(outer)
+        self.tabs.pack(fill='both', expand=True)
+        mode_page = ScrollArea(self.tabs)
+        self.tabs.add(mode_page, text='모드 선택')
+        start = mode_page.body
+        editor = ScrollArea(self.tabs)
+        self.tabs.add(editor, text='시험 환경 설정')
+        network = ttk.Frame(self.tabs, padding=18)
+        self.tabs.add(network, text='감독관 연결')
+        self.network_enabled = tk.BooleanVar(master=root, value=self.connection_settings.enabled)
+        self.network_code = tk.StringVar(master=root, value=self.connection_settings.code)
+        self.network_seat = tk.StringVar(master=root, value=str(self.connection_settings.seat))
+        ttk.Checkbutton(network, text='감독관 PC로 실시간 영상·사건 보내기', variable=self.network_enabled).pack(anchor='w', pady=(0,16))
+        ttk.Label(network, text='감독관 PC에서 복사한 연결 코드').pack(anchor='w')
+        ttk.Entry(network, textvariable=self.network_code, show='●').pack(fill='x', pady=(6,16))
+        ttk.Label(network, text='이 PC의 자리 번호 · 다른 PC와 겹치지 않게 입력').pack(anchor='w')
+        ttk.Spinbox(network, from_=1, to=64, textvariable=self.network_seat, width=10).pack(anchor='w', pady=6)
+        ttk.Label(network, text='연결하면 감독관 PC에 이 자리의 영상과 사건이 표시됩니다. 감독관이 기록한 판단은 해당 시험 세션에 적용됩니다. 연결이 끊겨도 이 PC의 감지와 원본 로그는 계속 유지됩니다.',wraplength=680).pack(anchor='w',pady=16)
+
+        for mode, title, detail in (
+            ('exhibition', '전시 모드', '카메라 영상과 행동 안내를 화면에 표시합니다.\n관람객에게 감지 동작을 보여줄 때 사용합니다.'),
+            ('operation', '실제 운용 모드', '얼굴·시선 보정 중에만 영상을 표시하고 완료되면 자동으로 닫습니다.\n이후에도 감지·기록과 감독관 영상 전송은 계속됩니다.'),
+        ):
+            card = ttk.LabelFrame(start, text=title, padding=12)
+            card.pack(fill='x', pady=(0, 12))
+            ttk.Radiobutton(card, text=detail, variable=self.mode, value=mode).pack(anchor='w')
+        ttk.Label(start, textvariable=self.summary, wraplength=730, style='Muted.TLabel').pack(anchor='w', pady=(4, 10))
+        ttk.Label(start, text='감독관 확인 기준에 도달해도 시험은 계속됩니다.\n시험 중단·재시험은 감독관이 근거를 확인한 뒤 결정합니다.',
+                  wraplength=730).pack(anchor='w')
+        form = editor.body
+        form.columnconfigure(1, weight=1)
+        self.name, self.executable, self.cwd = tk.StringVar(master=self.root, ), tk.StringVar(master=self.root, ), tk.StringVar(master=self.root, )
+        self.kind_labels = {'generic': '일반 프로그램 · CBT', 'vscode': 'VS Code 독립 시험 창', 'ipython': 'IPython 콘솔'}
+        self.kind = tk.StringVar(master=self.root, value=self.kind_labels['generic'])
+        self.platform = tk.StringVar(master=self.root, value='windows' if os.name == 'nt' else 'linux')
+        self.console, self.keywords = tk.BooleanVar(master=self.root, ), tk.StringVar(master=self.root, )
+        for row, (label, variable) in enumerate((('환경 이름', self.name), ('실행 파일', self.executable), ('작업 폴더', self.cwd))):
+            ttk.Label(form, text=label).grid(row=row, column=0, sticky='w', padx=(0, 12), pady=7)
+            ttk.Entry(form, textvariable=variable).grid(row=row, column=1, sticky='ew')
+        ttk.Button(form, text='찾기', command=self._pick_exe).grid(row=1, column=2, padx=6)
+        ttk.Button(form, text='찾기', command=self._pick_dir).grid(row=2, column=2, padx=6)
+        ttk.Label(form, text='운영체제').grid(row=3, column=0, sticky='w', pady=7)
+        ttk.Combobox(form, textvariable=self.platform, values=('windows','linux'), state='readonly').grid(row=3, column=1, sticky='w')
+        ttk.Label(form, text='실행 방식').grid(row=4, column=0, sticky='w', pady=7)
+        ttk.Combobox(form, textvariable=self.kind, values=tuple(self.kind_labels.values()), state='readonly', width=28).grid(row=4, column=1, sticky='w')
+        ttk.Label(form, text='실행 옵션\n한 줄에 하나').grid(row=5, column=0, sticky='nw', pady=10)
+        self.args = tk.Text(form, height=3, width=45, font=('Malgun Gothic',10), relief='solid', borderwidth=1)
+        self.args.grid(row=5, column=1, columnspan=2, sticky='ew', pady=7)
+        ttk.Checkbutton(form, text='별도 콘솔 창 열기 (IPython 등)', variable=self.console).grid(row=6, column=1, sticky='w', pady=7)
+        ttk.Label(form, text='창 제목 키워드').grid(row=7, column=0, sticky='w', pady=7)
+        ttk.Entry(form, textvariable=self.keywords).grid(row=7, column=1, sticky='ew')
+        ttk.Label(form, text='선택 항목이며 쉼표로 구분합니다. 외부 허용 창은 기존 allowed_windows 설정을 사용합니다.\nLinux 창 감시·웹 CBT·원격 앱은 별도 연동 검증이 필요합니다.',
+                  wraplength=600, style='Muted.TLabel').grid(row=8, column=1, columnspan=2, sticky='w', pady=10)
+        footer = ttk.Frame(outer)
+        footer.pack(side='bottom', fill='x', pady=(14,0), before=self.tabs)
+        ttk.Button(footer, text='환경 추가', command=self.new).pack(side='left')
+        ttk.Button(footer, text='설정 저장', command=self.save).pack(side='left', padx=8)
+        ttk.Button(footer, text='감독관 화면', command=self.open_supervisor).pack(side='left')
+        self.start_button = ttk.Button(footer, text='입력 확인으로 →', style='Primary.TButton',
+                                      command=lambda: self.save(start=True))
+        self.start_button.pack(side='right')
+        ttk.Label(outer, textvariable=self.note, style='Muted.TLabel', wraplength=800).pack(side='bottom', anchor='w', pady=(8,0), before=footer)
+        self.picker.bind('<<ComboboxSelected>>', self.load)
+        if self.profiles:
+            self.picker.current(0)
+            self.load()
+        else:
+            self.new()
+
+    def open_supervisor(self):
+        import subprocess
+        subprocess.Popen([sys.executable, str(BASE_DIR/'supervisor.py')], cwd=BASE_DIR,
+                         creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+
+    def _pick_exe(self):
+        from tkinter import filedialog
+        value = filedialog.askopenfilename(parent=self.root, title='시험 프로그램 실행 파일')
+        if value: self.executable.set(value)
+
+    def _pick_dir(self):
+        from tkinter import filedialog
+        value = filedialog.askdirectory(parent=self.root, title='시험 작업 폴더')
+        if value: self.cwd.set(value)
+
+    def load(self, _event=None):
+        index = self.picker.current()
         if index < 0: return
-        p = profiles[index]
-        current_id = p.id
-        for variable, value in ((name, p.name), (executable, p.executable), (cwd, p.working_directory),
-                                (kind, kind_labels[p.kind]), (platform, p.platform), (console, p.console),
-                                (keywords, ','.join(p.window_keywords))): variable.set(value)
-        args.delete('1.0', 'end')
-        args.insert('1.0', '\n'.join(p.arguments))
-    def new():
-        nonlocal current_id
-        current_id = None
-        picker.set('새 환경')
-        name.set('새 시험 환경'); executable.set(''); cwd.set(str(BASE_DIR / 'exam_workspace'))
-        kind.set(kind_labels['generic']); console.set(False); keywords.set(''); args.delete('1.0', 'end')
-    def save(start=False):
-        nonlocal result, current_id
+        p = self.profiles[index]
+        self.current_id = p.id
+        for variable, value in ((self.name,p.name),(self.executable,p.executable),(self.cwd,p.working_directory),
+                                (self.kind,self.kind_labels[p.kind]),(self.platform,p.platform),
+                                (self.console,p.console),(self.keywords,','.join(p.window_keywords))):
+            variable.set(value)
+        self.args.delete('1.0','end')
+        self.args.insert('1.0','\n'.join(p.arguments))
+        self.summary.set(f'선택한 환경: {p.name} · {self.kind_labels[p.kind]}\n경로와 실행 옵션은 「시험 환경 설정」 탭에서 확인하세요.')
+
+    def new(self):
+        self.current_id = None
+        self.picker.set('새 환경')
+        self.name.set('새 시험 환경')
+        self.executable.set('')
+        self.cwd.set(str(BASE_DIR/'exam_workspace'))
+        self.kind.set(self.kind_labels['generic'])
+        self.platform.set('windows' if os.name == 'nt' else 'linux')
+        self.console.set(False)
+        self.keywords.set('')
+        self.args.delete('1.0','end')
+        self.summary.set('시험 프로그램을 설정한 뒤 저장하세요.')
+        self.tabs.select(1)
+
+    def save(self, start=False):
+        from tkinter import messagebox
         try:
-            p = ExamProfile.from_dict({'id': current_id or uuid4().hex, 'name': name.get().strip(),
-                'executable': executable.get().strip(), 'working_directory': cwd.get().strip(),
-                'kind': next(key for key, label in kind_labels.items() if label == kind.get()), 'platform': platform.get(), 'console': console.get(),
-                'arguments': [s for s in args.get('1.0', 'end-1c').splitlines() if s],
-                'allowed_windows': list(next((old.allowed_windows for old in profiles if old.id == current_id), ())),
-                'window_keywords': [s.strip().lower() for s in keywords.get().split(',') if s.strip()]})
+            p = ExamProfile.from_dict({
+                'id': self.current_id or uuid4().hex, 'name': self.name.get().strip(),
+                'executable': self.executable.get().strip(), 'working_directory': self.cwd.get().strip(),
+                'kind': next(key for key,label in self.kind_labels.items() if label==self.kind.get()),
+                'platform': self.platform.get(), 'console': self.console.get(),
+                'arguments': [s for s in self.args.get('1.0','end-1c').splitlines() if s],
+                'window_keywords': [s.strip().lower() for s in self.keywords.get().split(',') if s.strip()],
+                'allowed_windows': list(next((old.allowed_windows for old in self.profiles if old.id==self.current_id), ())),
+            })
+            connection = ConnectionSettings(self.network_enabled.get(),int(self.network_seat.get()),
+                self.network_code.get().strip(),self.connection_settings.client_id).validate()
+            selection = LaunchSelection(p, self.mode.get(), connection if connection.enabled else None)
             if start:
-                p.command(BASE_DIR / 'exam_runs' / 'validation')
+                p.command(BASE_DIR/'exam_runs'/'validation')
                 if p.kind == 'ipython':
                     import subprocess
-                    command, folder = p.command(BASE_DIR / 'exam_runs' / 'validation')
+                    command, folder = p.command(BASE_DIR/'exam_runs'/'validation')
                     try:
-                        check = subprocess.run([command[0], '-c', 'import IPython'], cwd=folder,
-                            capture_output=True, timeout=10, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                        check = subprocess.run([command[0],'-c','import IPython'],cwd=folder,
+                            capture_output=True,timeout=10,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
                     except subprocess.TimeoutExpired:
                         raise ValueError('선택한 Python의 IPython 확인 시간이 초과됐습니다.')
                     if check.returncode:
-                        raise ValueError('선택한 Python에 IPython이 설치되어 있지 않습니다. 실행 환경을 확인하세요.')
-            updated = [p if old.id == p.id else old for old in profiles]
-            if current_id is None: updated.append(p)
+                        raise ValueError('선택한 Python에 IPython이 설치되어 있지 않습니다.')
+            updated = [p if old.id==p.id else old for old in self.profiles]
+            if self.current_id is None: updated.append(p)
             save_profiles(updated)
-            profiles[:] = updated
-            current_id = p.id
-            picker.configure(values=[old.name for old in profiles])
-            picker.current(next(i for i, old in enumerate(profiles) if old.id == p.id))
-            note.set('환경 설정을 저장했습니다.')
+            if connection.enabled or self.connection_settings.enabled:
+                save_connection(connection)
+            self.connection_settings = connection
+            self.profiles[:] = updated
+            self.current_id = p.id
+            self.picker.configure(values=[old.name for old in updated])
+            self.picker.current(next(i for i,old in enumerate(updated) if old.id==p.id))
+            self.summary.set(f'선택한 환경: {p.name} · {self.kind_labels[p.kind]}')
+            self.note.set('환경 설정을 저장했습니다.')
             if start:
-                result = p
-                root.destroy()
+                self.result = selection
+                self.root.destroy()
         except (OSError, ValueError, TypeError) as error:
-            messagebox.showerror('환경 설정 확인', str(error), parent=root)
-    picker.bind('<<ComboboxSelected>>', load)
-    buttons = ttk.Frame(panel)
-    buttons.pack(fill='x')
-    ttk.Button(buttons, text='환경 추가', command=new).pack(side='left')
-    ttk.Button(buttons, text='설정 저장', command=save).pack(side='left', padx=8)
-    ttk.Button(buttons, text='이 환경으로 시험 시작', command=lambda: save(True)).pack(side='right')
-    ttk.Label(panel, textvariable=note).pack(anchor='w', pady=8)
-    if profiles: picker.current(0); load()
-    else: new()
+            messagebox.showerror('환경 설정 확인',str(error),parent=self.root)
+
+
+def choose_launch() -> LaunchSelection | None:
+    import tkinter as tk
+    from tkinter import messagebox
+    root = tk.Tk()
+    try:
+        window = LaunchWindow(root)
+    except (OSError, ValueError, TypeError) as error:
+        messagebox.showerror('시험 설정 읽기 실패',str(error),parent=root)
+        root.destroy()
+        return None
     root.mainloop()
-    return result
+    return window.result
+
+
+def choose_profile() -> ExamProfile | None:
+    """Compatibility entry point for callers that only need an exam profile."""
+    selection = choose_launch()
+    return selection.profile if selection else None

@@ -190,7 +190,7 @@ class KeyboardMonitor:
         if key == keyboard.Key.esc:
             self.escape_generation += 1
             self.escape_was_modified = self._ctrl() or self._alt() or self._shift() or self._win()
-            if not self.escape_was_modified:
+            if not self.escape_was_modified and self.config.escape_exits:
                 # Request exit on press, even if a release event is lost.
                 self.stop_event.set()
                 return False
@@ -225,7 +225,7 @@ class KeyboardMonitor:
         )
         if key == keyboard.Key.esc:
             self.escape_was_modified = False
-        if unmodified_escape:
+        if unmodified_escape and self.config.escape_exits:
             self.stop_event.set()
             print("\nESC 입력 - 프로그램 종료")
             return False
@@ -353,7 +353,8 @@ class KeyboardMonitor:
                 ), self.config.typing_event_cooldown_sec)
 
     def _run(self) -> None:
-        print("키 입력 행동 분석 시작 (입력 내용은 저장하지 않음, 종료: ESC)")
+        exit_hint = "ESC 또는 영상 창 X" if self.config.escape_exits else "상태창의 종료 버튼"
+        print(f"키 입력 행동 분석 시작 (입력 내용은 저장하지 않음, 종료: {exit_hint})")
         listener = keyboard.Listener(on_press=self._on_press, on_release=self._on_release)
         try:
             listener.start()
@@ -362,7 +363,7 @@ class KeyboardMonitor:
                     self.hook_failed = True
                     self.output_queue.put(RiskEvent(
                         time.monotonic(), "system", "KEYBOARD_HOOK_STOPPED", 0.0,
-                        context="키 입력 감시 중단; ESC 보조 감시와 창 닫기는 유지",
+                        context=f"키 입력 감시 중단; 종료 경로: {exit_hint}",
                     ))
                     break
                 now = time.monotonic()
@@ -374,7 +375,7 @@ class KeyboardMonitor:
             self.output_queue.put(RiskEvent(
                 time.monotonic(), "system", "KEYBOARD_HOOK_FAILED", 0.0,
                 value=type(error).__name__,
-                context="키 입력 감시 실패; ESC 보조 감시와 창 닫기는 유지",
+                context=f"키 입력 감시 실패; 종료 경로: {exit_hint}",
             ))
         finally:
             listener.stop()

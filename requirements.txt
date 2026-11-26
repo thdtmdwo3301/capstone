@@ -6,3 +6,9 @@ numpy==1.26.4
 pynput==1.8.2
 # Example console exam profile.
 ipython==9.17.1
+
+# Korean notification text on the camera overlay.
+pillow==12.3.0
+
+# TLS certificate generation for the multi-PC supervisor link.
+cryptography==50.0.2

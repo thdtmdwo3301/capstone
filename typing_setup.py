@@ -46,26 +46,29 @@ def make_reference(config: Config, times: list[float], elapsed: float,
 def run_typing_setup(config: Config) -> TypingReference | None:
     import tkinter as tk
     from tkinter import ttk
+    from ui_theme import apply_theme, header, MODE_NAMES
 
     root = tk.Tk()
-    root.title("시험 시작 안내 및 입력 확인")
-    root.geometry("760x460")
-    root.minsize(660, 430)
-    root.attributes("-topmost", True)
+    apply_theme(root, "입력 확인", (830, 600), (740, 560))
     result: TypingReference | None = None
     times: list[float] = []
     started: float | None = None
     pasted = False
-    note = tk.StringVar(value="아래 문장을 평소 속도로 직접 입력해 주세요.")
+    note = tk.StringVar(master=root, value="안내 문장을 평소 속도로 직접 입력해 주세요.")
     panel = ttk.Frame(root, padding=24)
     panel.pack(fill="both", expand=True)
-    ttk.Label(panel, text="시험 시작 전 확인", font=("Malgun Gothic", 16, "bold")).pack(anchor="w")
-    ttk.Label(panel, text=PHRASE, wraplength=690, font=("Malgun Gothic", 12)).pack(anchor="w", pady=18)
-    ttk.Label(panel, text="입력 내용은 저장하지 않습니다. 측정한 시간과 입력 횟수만 사용합니다.",
-              wraplength=690).pack(anchor="w")
-    entry = tk.Text(panel, height=4, wrap="word", font=("Malgun Gothic", 12), undo=False)
-    entry.pack(fill="x", pady=12)
-    ttk.Label(panel, textvariable=note, wraplength=690).pack(anchor="w", pady=8)
+    header(panel, "02 / 02", "시작 전, 입력을 확인할게요",
+           f"{MODE_NAMES[config.display_mode]} · 안내 문장을 평소 속도로 직접 입력해 주세요.")
+    phrase_card = ttk.LabelFrame(panel, text="입력할 문장", padding=16)
+    phrase_card.pack(fill="x", pady=(0, 14))
+    ttk.Label(phrase_card, text=PHRASE, wraplength=700,
+              font=("Malgun Gothic", 12)).pack(anchor="w")
+    ttk.Label(panel, text="입력 내용은 저장하지 않습니다. 시간과 입력 횟수만 기준 측정에 사용합니다.",
+              wraplength=730, style="Muted.TLabel").pack(anchor="w")
+    entry = tk.Text(panel, height=4, wrap="word", font=("Malgun Gothic", 12),
+                    undo=False, relief="solid", borderwidth=1, padx=10, pady=10)
+    entry.pack(fill="both", expand=True, pady=12)
+    ttk.Label(panel, textvariable=note, wraplength=730).pack(anchor="w", pady=8)
 
     def on_key(event):
         nonlocal started
@@ -92,7 +95,7 @@ def run_typing_setup(config: Config) -> TypingReference | None:
         entry.delete("1.0", "end")
         times.clear()
         started, pasted = None, False
-        note.set("아래 문장을 평소 속도로 직접 입력해 주세요.")
+        note.set("안내 문장을 평소 속도로 직접 입력해 주세요.")
         entry.focus_set()
 
     def finish():
@@ -116,9 +119,10 @@ def run_typing_setup(config: Config) -> TypingReference | None:
 
     buttons = ttk.Frame(panel)
     buttons.pack(fill="x", pady=12)
-    ttk.Button(buttons, text="입력 확인 후 시작", command=finish).pack(side="left")
-    ttk.Button(buttons, text="다시 입력", command=reset).pack(side="left", padx=8)
-    ttk.Button(buttons, text="측정 생략 · 기본 기준으로 시작", command=fallback).pack(side="right")
+    ttk.Button(buttons, text="다시 입력", command=reset).pack(side="left")
+    ttk.Button(buttons, text="기본 기준으로 시작", command=fallback).pack(side="left", padx=8)
+    ttk.Button(buttons, text="확인하고 시험 시작 →", command=finish,
+               style="Primary.TButton").pack(side="right")
     entry.bind("<KeyPress>", on_key)
     for binding in ("<<Paste>>", "<Control-v>", "<Control-V>", "<Shift-Insert>"):
         entry.bind(binding, block_paste)
