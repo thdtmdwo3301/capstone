@@ -280,6 +280,18 @@ SCORE_STATUS는 1초마다 R/C/B/대기 상태를 기록하되 점수를 더하�
 
 이 변경은 파일 읽기·목록 갱신 중 UI 정지를 줄이는 개선입니다. LAN 전송 지연, 카메라 드라이버 지연, 아주 큰 근거 파일의 판단 저장 시간까지 일정한 지연으로 보장하는 것은 아닙니다.
 
+## 누적 로그 수신 성능
+
+감독관 수신 경로는 새 CSV 기록만 검증·추가하고, 재전송은 해당 바이트 구간만 비교합니다.
+영상만 갱신하는 요청에서는 과거 로그를 읽지 않습니다. 점수·검토 범위·원본 기록은 유지합니다.
+측정 조건과 남은 한계는 [성능 검증 기록](docs/PERFORMANCE_CHECK.md)을 참고하세요.
+
+Windows GUI 테스트는 모듈별 독립 프로세스 실행을 권장합니다. 모든 테스트 파일을 실행하고 네이티브 종료도 실패로 처리합니다.
+
+```powershell
+.\.venv\Scripts\python.exe tools\run_tests_isolated.py --log validation\isolated-tests.log
+```
+
 ## 검증과 재현
 
 ```powershell

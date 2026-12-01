@@ -302,8 +302,11 @@ class SupervisorApp:
             if state and state.online(now): online+=1
             if state and not state.ended and state.snapshot and state.snapshot.latest and state.snapshot.latest.row['ReviewPending']=='1':
                 pending+=1
-                calls=[e.row['EventId'] for e in state.snapshot.events if e.kind=='REVIEW_REQUESTED']
-                key=(str(state.path),calls[-1] if calls else 'pending')
+                alert_id = getattr(state, 'latest_review_id', None)
+                if alert_id is None:  # Compatibility with manually loaded state.
+                    alert_id = next((e.row['EventId'] for e in reversed(state.snapshot.events)
+                                     if e.kind == 'REVIEW_REQUESTED'), '')
+                key = (str(state.path), alert_id or 'pending')
                 if key not in self.alerts:
                     self.alerts.add(key);self.root.deiconify();self.root.lift()
             button=self.dock_buttons.get(seat)

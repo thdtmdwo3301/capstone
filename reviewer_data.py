@@ -140,7 +140,12 @@ def read_snapshot(path: Path) -> LogSnapshot:
     path = Path(path).resolve()
     if not path.exists():
         return LogSnapshot(path, '', '', (), '로그 파일 생성 대기 중')
-    raw = path.read_bytes()
+    return snapshot_from_bytes(path.read_bytes(), path)
+
+
+def snapshot_from_bytes(raw: bytes, path: Path) -> LogSnapshot:
+    """Parse CSV bytes with the same validation as the on-disk reader."""
+    path = Path(path).resolve()
     # Writers append complete CSV records ending in a newline. Do not display a
     # partial final record, including incomplete UTF-8 or a quoted context field.
     end = raw.rfind(b'\n') + 1
@@ -207,6 +212,43 @@ def read_snapshot(path: Path) -> LogSnapshot:
     warning = f'형식이 잘못된 {invalid}개 행을 제외했습니다.' if invalid else ''
     return LogSnapshot(path, session_id, anchor.row['WallTime'] if anchor else '',
                        tuple(events), warning, pending)
+
+
+
+def append_snapshot(previous: LogSnapshot | None, chunk: bytes, path: Path) -> LogSnapshot:
+    """Validate only new complete records; retain immutable historical evidence.
+
+    Received logs use the modern schema. The initial chunk contains its header;
+    subsequent chunks contain records only. No old record is reparsed here.
+    """
+    if previous is None:
+        incoming = snapshot_from_bytes(chunk, path)
+        header = next(csv.reader(io.StringIO(chunk.decode('utf-8-sig'))), [])
+        if header != list(FIELDS):
+            raise ValueError('현재 세션 로그 형식이 아닙니다.')
+    else:
+        if previous.warning or previous.pending:
+            raise ValueError('기존 로그 근거가 완전하지 않습니다.')
+        header = (','.join(FIELDS) + '\r\n').encode('utf-8')
+        incoming = snapshot_from_bytes(header + chunk, path)
+    if incoming.warning or incoming.pending:
+        raise ValueError('손상되거나 불완전한 추가 사건 로그')
+    if previous is None or not previous.events:
+        return incoming
+    if not incoming.events:
+        return previous
+    if incoming.session_id != previous.session_id:
+        raise ValueError('추가 사건의 세션 ID가 일치하지 않습니다.')
+    if incoming.events[0].cumulative + 1e-6 < previous.cumulative:
+        raise ValueError('추가 사건의 누적 점수가 감소했습니다.')
+    starts = [event for event in incoming.events if event.kind == 'SESSION_START']
+    if starts and any(event.kind == 'SESSION_START' for event in previous.events):
+        raise ValueError('여러 세션이 합쳐진 CSV입니다. 세션별 로그를 선택하세요.')
+    offset = len(previous.events)
+    added = tuple(LogEvent(offset + event.index, event.row) for event in incoming.events)
+    return LogSnapshot(Path(path).resolve(), previous.session_id,
+                       incoming.started_at if starts else previous.started_at,
+                       previous.events + added)
 
 
 def save_decision(snapshot: LogSnapshot, directory: Path, *, reviewer: str,

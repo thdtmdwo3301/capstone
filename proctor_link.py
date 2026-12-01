@@ -21,7 +21,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from PIL import Image
-from reviewer_data import FIELDS, read_snapshot
+from reviewer_data import FIELDS, read_snapshot, append_snapshot
 from review_control import _write_json, request_control
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -104,7 +104,7 @@ def complete_records(raw):
     try:
         for row in csv.reader(stream,strict=True):
             pos=stream.tell()
-            if len(row)==len(FIELDS) and text[:pos].endswith('\n'):
+            if len(row)==len(FIELDS) and text[pos-1] == '\n':
                 end=pos
     except csv.Error:
         pass
@@ -147,6 +147,9 @@ class SeatState:
     ended: bool = False
     video_status: str = ''
     review_failed: bool = False
+    # None supports older/manual SeatState fixtures; production caches alert IDs.
+    latest_review_id: str | None = None
+    log_signature: tuple | None = None
 
     def online(self, now=None):
         return not self.ended and (time.monotonic() if now is None else now)-self.last_seen < STALE_SEC
@@ -194,43 +197,51 @@ class SeatRegistry:
                 path.parent.mkdir(parents=True,exist_ok=True)
                 state=SeatState(seat,client,sid,path)
                 self.seats[seat]=state
-            existing=state.path.read_bytes() if state.path.exists() else b''
-            if offset>len(existing):
-                return {'offset':len(existing),'decisions':[]}
-            if offset<len(existing):
-                if existing[offset:offset+len(chunk)]!=chunk:
-                    raise ValueError('로그 재전송 내용 불일치')
+            stat = state.path.stat() if state.path.exists() else None
+            size = stat.st_size if stat else 0
+            signature = (size, stat.st_mtime_ns) if stat else None
+            if size and (state.snapshot is None or state.log_signature != signature):
+                # One recovery read if an existing file changed outside this receiver.
+                with state.path.open('r', encoding='utf-8-sig', newline='') as stream:
+                    if next(csv.reader(stream), []) != list(FIELDS):
+                        raise ValueError('현재 세션 로그 형식이 아닙니다.')
+                recovered = read_snapshot(state.path)
+                if (recovered.warning or recovered.pending
+                        or (recovered.events and recovered.session_id != sid)
+                        or (recovered.events and tuple(recovered.events[0].row) != FIELDS)):
+                    raise ValueError('손상되거나 다른 세션의 사건 로그')
+                self._publish_events(state, recovered, recovered.events)
+                state.log_signature = signature
+            if offset > size:
+                return {'offset': size, 'decisions': []}
+            if offset < size:
+                # Retransmission verifies its byte range, not the entire log.
+                with state.path.open('rb') as stream:
+                    stream.seek(offset)
+                    if stream.read(len(chunk)) != chunk:
+                        raise ValueError('로그 재전송 내용 불일치')
             elif chunk:
-                if len(existing)+len(chunk)>MAX_LOG:
+                if size + len(chunk) > MAX_LOG:
                     raise ValueError('이 세션의 감독관 로그 용량 한도 초과; 응시자 PC 원본 유지')
-                temporary=state.path.with_suffix('.incoming')
-                temporary.write_bytes(existing+chunk)
+                previous = state.snapshot if size else None
+                snapshot = append_snapshot(previous, chunk, state.path)
+                if snapshot.events and snapshot.session_id != sid:
+                    raise ValueError('손상되거나 다른 세션의 사건 로그')
+                # Validate before append. Readers already tolerate a record in flight.
+                # Roll a failed write back to the last acknowledged byte boundary.
                 try:
-                    first=next(csv.reader(io.StringIO((existing+chunk).decode('utf-8-sig'))),[])
-                    if first!=list(FIELDS): raise ValueError('현재 세션 로그 형식이 아닙니다.')
-                    snapshot=read_snapshot(temporary)
-                    if snapshot.warning or snapshot.pending or (snapshot.events and snapshot.session_id!=sid):
-                        raise ValueError('손상되거나 다른 세션의 사건 로그')
-                    os.replace(temporary,state.path)
-                finally:
-                    temporary.unlink(missing_ok=True)
-                state.snapshot=replace(snapshot,path=state.path)
-                for event in state.snapshot.events:
-                    event_id=event.row['EventId']
-                    if event_id not in state.event_ids:
-                        state.event_ids.add(event_id)
-                        if event.kind == 'VIDEO_STATUS':
-                            from monitor_health import VIDEO_MESSAGES
-                            value = event.row['Value']
-                            state.video_status = value if value in VIDEO_MESSAGES else ''
-                        elif event.kind == 'REVIEW_WINDOW_FAILED':
-                            state.review_failed = True
-                        elif event.kind == 'REVIEW_WINDOW_RECOVERED':
-                            state.review_failed = False
-                        if event.contribution>0:
-                            state.latest_event=event
-                            state.blink_until=time.monotonic()+6
-                state.ended=any(e.kind=='SESSION_END' for e in state.snapshot.events)
+                    with state.path.open('ab') as stream:
+                        if stream.write(chunk) != len(chunk):
+                            raise OSError('감독관 로그 추가 기록이 완료되지 않았습니다.')
+                except OSError:
+                    if state.path.exists() and state.path.stat().st_size != size:
+                        with state.path.open('r+b') as stream:
+                            stream.truncate(size)
+                    raise
+                added = snapshot.events[len(previous.events):] if previous else snapshot.events
+                self._publish_events(state, snapshot, added)
+                stat = state.path.stat()
+                state.log_signature = (stat.st_size, stat.st_mtime_ns)
             state.last_seen=time.monotonic()
             if frame and not state.ended:
                 state.frame=frame;state.frame_at=state.last_seen;state.frame_version+=1
@@ -239,6 +250,31 @@ class SeatRegistry:
             self._results(state,packet.get('results',[]))
             decisions=self._decisions(state)
             return {'offset':state.path.stat().st_size if state.path.exists() else 0,'decisions':decisions}
+
+    def _publish_events(self, state, snapshot, events):
+        state.snapshot = snapshot
+        if state.latest_review_id is None:
+            state.latest_review_id = ''
+        for event in events:
+            event_id = event.row['EventId']
+            if event_id in state.event_ids:
+                continue
+            state.event_ids.add(event_id)
+            if event.kind == 'VIDEO_STATUS':
+                from monitor_health import VIDEO_MESSAGES
+                value = event.row['Value']
+                state.video_status = value if value in VIDEO_MESSAGES else ''
+            elif event.kind == 'REVIEW_WINDOW_FAILED':
+                state.review_failed = True
+            elif event.kind == 'REVIEW_WINDOW_RECOVERED':
+                state.review_failed = False
+            elif event.kind == 'REVIEW_REQUESTED':
+                state.latest_review_id = event_id
+            elif event.kind == 'SESSION_END':
+                state.ended = True
+            if event.contribution > 0:
+                state.latest_event = event
+                state.blink_until = time.monotonic() + 6
 
     def _decisions(self,state):
         result=[]

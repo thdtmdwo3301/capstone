@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import queue
 import signal
 import sys
@@ -133,6 +134,10 @@ def main(profile: ExamProfile | None = None, display_mode: str | None = None, co
     print(f"Python: {sys.executable}", flush=True)
     print(f"적용 설정: {runtime_settings}", flush=True)
     typing_reference = run_typing_setup(config)
+    # Destroyed setup windows can retain Tk objects in reference cycles.
+    # Collect them on their owning thread before MediaPipe/input/network workers
+    # can trigger Python GC; off-thread Tcl finalization aborts the process.
+    gc.collect()
     if typing_reference is None:
         return
     session_start = time.monotonic()
