@@ -89,6 +89,8 @@ class SupervisorApp:
 
     def __init__(self,root,server,seats=7):
         self.root=root;self.server=server;self.closed=False;self.tiles={};self.reviewers={}
+        self.review_retries={}
+        self.review_notice=tk.StringVar(master=root,value="")
         self.alerts=set();self.slot_count=max(1,min(64,seats));self.poll_id=None
         self.layouts={};self.minimized=set();self.dock_buttons={};self.active_seat=None
         self.gesture=None;self.gesture_base=None;self.home_layouts={}
@@ -106,6 +108,7 @@ class SupervisorApp:
         self.picker.bind('<<ComboboxSelected>>',lambda _:self.select(self.picker.current()+1))
         self.summary=ttk.Label(outer,text='연결 대기',font=('Malgun Gothic',11))
         self.summary.pack(anchor='w',pady=(0,6))
+        ttk.Label(outer,textvariable=self.review_notice,foreground='#a52a39',wraplength=1000).pack(anchor='w')
         ttk.Label(outer,text='이동·크기 조절 시 주변 창 자동 이동 · 영상/제목 더블클릭으로 원래 위치·크기 복원 · —로 접기',
                   style='Muted.TLabel').pack(anchor='w',pady=(0,10))
         self.dock=ttk.Frame(outer)
@@ -288,13 +291,52 @@ class SupervisorApp:
         if current and current.poll() is None:
             from review_session import _restore_review_window
             _restore_review_window(current.pid);return
-        self.reviewers[key]=subprocess.Popen([sys.executable,str(Path(__file__).with_name('reviewer.py')),
-            '--log',str(path),'--control-log',str(path),'--seat-label',f'자리 {seat}' if seat else ''],cwd=Path(__file__).parent,
-            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        retry=self.review_retries.get(key)
+        if retry and time.monotonic()<retry['next_at']:
+            return False
+        try:
+            self.reviewers[key]=subprocess.Popen([sys.executable,str(Path(__file__).with_name('reviewer.py')),
+                '--log',str(path),'--control-log',str(path),'--seat-label',f'자리 {seat}' if seat else ''],cwd=Path(__file__).parent,
+                creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        except OSError as error:
+            self._review_failed(key,path,session_id,seat,error)
+            return False
+        self.review_retries.pop(key,None)
+        if not self.review_retries:
+            self.review_notice.set('')
+        return True
+
+    def _review_failed(self,key,path,session_id,seat,error):
+        self.review_retries[key]=dict(path=Path(path),session_id=session_id,seat=seat,
+                                     next_at=time.monotonic()+5)
+        self.review_notice.set(f'자리 {seat or "—"} 근거 창 실행 실패 · 5초 간격 재시도 · {str(error)[:120]}')
+
+    def _retry_reviews(self,states,now):
+        # A child can fail during imports even when Popen itself succeeded.
+        for key,process in list(self.reviewers.items()):
+            result=process.poll()
+            if result is not None:
+                self.reviewers.pop(key,None)
+                if result != 0 and key not in self.review_retries:
+                    state=next((s for s in states.values() if str(s.path.resolve())==key),None)
+                    if state is not None:
+                        self._review_failed(key,state.path,state.session_id,state.seat,
+                                            f'검토창 프로세스 종료 코드 {result}')
+        for key,retry in list(self.review_retries.items()):
+            state=states.get(retry['seat'])
+            if (not retry['path'].exists()
+                    or (state is not None and state.session_id != retry['session_id'])):
+                self.review_retries.pop(key,None)
+                continue
+            if now>=retry['next_at']:
+                self.open_review(retry['path'],retry['session_id'],retry['seat'])
+        if not self.review_retries:
+            self.review_notice.set('')
 
     def _poll(self):
         if self.closed: return
         states=self.server.registry.list_seats();now=time.monotonic()
+        self._retry_reviews(states,now)
         self._add_tiles(max([self.slot_count,*states.keys()]))
         online=pending=0
         for seat,tile in self.tiles.items():
@@ -346,7 +388,9 @@ class SupervisorApp:
         if self.poll_id is not None:
             self.root.after_cancel(self.poll_id)
         for process in self.reviewers.values():
-            if process.poll() is None: process.terminate()
+            if process.poll() is None:
+                try: process.terminate()
+                except OSError: pass
         self.server.close();self.root.destroy()
 
 

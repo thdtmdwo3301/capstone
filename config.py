@@ -125,6 +125,10 @@ class Config:
     score_window_sec: float = 20.0
     score_half_life_sec: float = 9.0
     review_threshold: float = 100.0
+    # Notification cadence only; these values never contribute to risk scores.
+    review_reminder_points: float = 100.0
+    review_reminder_sec: float = 60.0
+    review_reminder_min_sec: float = 10.0
     combo_window_sec: float = 5.0
     combo_cooldown_sec: float = 4.0
     watch_enter: float = 25.0
@@ -173,6 +177,11 @@ class Config:
         if any(not math.isfinite(v) or v <= 0 for v in
                (self.review_threshold, self.score_window_sec, self.score_half_life_sec)):
             raise ValueError('점수 시간 및 검토 임계값은 유한한 양수여야 합니다.')
+        if any(not math.isfinite(v) or v <= 0 for v in
+               (self.review_reminder_points, self.review_reminder_sec, self.review_reminder_min_sec)):
+            raise ValueError('재알림 점수 및 간격은 유한한 양수여야 합니다.')
+        if self.review_reminder_min_sec > self.review_reminder_sec:
+            raise ValueError('최소 재알림 간격은 시간 재알림 간격 이하여야 합니다.')
         if not self.test_mode:
             object.__setattr__(self, "head_min_duration", 2.0)
             object.__setattr__(self, "head_repeat_sec", 8.0)

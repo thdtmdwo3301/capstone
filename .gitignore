@@ -41,3 +41,4 @@ Thumbs.db
 # Supervisor pairing secrets and replicated session evidence
 /supervisor_connection.json
 /supervisor_records/
+/transfer_reports/

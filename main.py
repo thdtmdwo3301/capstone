@@ -399,7 +399,7 @@ def main(profile: ExamProfile | None = None, display_mode: str | None = None, co
             logger.write(RiskEvent(time.monotonic(), 'system', 'SESSION_END', 0,
                                   value='ERROR', context=f'session_id={session_id}'), engine.score, engine.state)
         if failed and remote_sender is not None:
-            remote_sender.close()
+            _finish_remote(remote_sender)
         if failed and control_command is not None:
             review_control.complete(control_command, "error", "모니터링 종료 중 오류가 발생했습니다. 실행 로그를 확인하세요.")
     logger.write(RiskEvent(time.monotonic(), 'system', 'SESSION_END', 0,
@@ -409,11 +409,31 @@ def main(profile: ExamProfile | None = None, display_mode: str | None = None, co
     if control_command is not None:
         if stop_error:
             review_control.complete(control_command, 'error', '시험 앱 종료 확인 실패: ' + stop_error)
-            if remote_sender is not None: remote_sender.close()
+            if remote_sender is not None: _finish_remote(remote_sender)
             return None
         return review_control, control_command
-    if remote_sender is not None: remote_sender.close()
+    if remote_sender is not None: _finish_remote(remote_sender)
     return None
+
+
+def _finish_remote(sender):
+    if sender is None:
+        return
+    if sender.close() is False:
+        if getattr(sender, '_transfer_warning_shown', False):
+            return
+        sender._transfer_warning_shown=True
+        import tkinter as tk
+        from tkinter import messagebox
+        root=tk.Tk(); root.withdraw()
+        try:
+            messagebox.showwarning('감독관 기록 전송 미완료',
+                '시험 감시는 종료했지만 감독관 PC에 모든 기록 전달을 확인하지 못했습니다.\n'
+                '응시자 PC의 원본 기록은 보존했습니다.\n'
+                f'전송 확인 파일: {sender.transfer_report}\n'
+                'README의 미전송 기록 복구 절차를 확인하세요.', parent=root)
+        finally:
+            root.destroy()
 
 
 def run_application(profile: ExamProfile | None = None, display_mode: str | None = None, connection=None) -> None:
@@ -433,13 +453,13 @@ def run_application(profile: ExamProfile | None = None, display_mode: str | None
         if command.action == "stop":
             controller.complete(command, message="모니터링 종료 완료. 감독관 판단과 근거를 보관했습니다.")
             sender = getattr(controller, "remote_sender", None)
-            if sender is not None: sender.close()
+            if sender is not None: _finish_remote(sender)
             return
         if command.action != 'restart':
             raise ValueError('새 시험은 명시적인 재시험 요청으로만 시작합니다.')
         controller.complete(command, message="기존 세션 보관 및 시험 앱 종료 완료. 새 세션 시작 안내로 이동합니다.")
         sender = getattr(controller, "remote_sender", None)
-        if sender is not None: sender.close()
+        if sender is not None: _finish_remote(sender)
 
 
 if __name__ == "__main__":

@@ -46,6 +46,9 @@ class ReviewSession:
         self.last_status = -float('inf')
         self.operator_was_active = False
         self.remote_active = lambda: False
+        self.remote_was_active = False
+        self.last_alert_at = None
+        self.last_alert_points = 0.0
 
     def log(self, kind, value='', **context):
         self.logger.write(RiskEvent(time.monotonic(), 'system', kind, 0, value=value,
@@ -57,7 +60,7 @@ class ReviewSession:
                     and foreground_details()[2] == self.process.pid)
 
     def open_window(self, now=None):
-        """A failed launch is retryable; a successfully closed window is not."""
+        """Reuse a live window; retry failed launches and reopen on a new alert."""
         now = time.monotonic() if now is None else now
         self.next_open_attempt = now + 5.0
         if self.process is not None and self.process.poll() is None:
@@ -81,6 +84,19 @@ class ReviewSession:
             self.opened_generation = self.engine.review_generation
         return True
 
+    def _notify(self, now, reason):
+        """A fresh delivery ID, never a fresh scoring event or review scope."""
+        engine = self.engine
+        self.log('REVIEW_REQUESTED', str(engine.review_generation),
+                 reason=reason, reminder=reason != 'initial',
+                 threshold=engine.config.review_threshold, cumulative=engine.total_points,
+                 reviewed=engine.reviewed_points, through=engine.reviewed_sequence,
+                 additional_points=max(0.0, engine.total_points-self.last_alert_points)
+                 if self.last_alert_at is not None else 0.0)
+        self.last_alert_at = now
+        self.last_alert_points = engine.total_points
+        self.opened_generation = 0
+
     def tick(self, now):
         engine = self.engine
         operator = self.operator_active()
@@ -88,11 +104,25 @@ class ReviewSession:
             self.operator_was_active = operator
             self.log('PROCTOR_FOCUS_ENTER' if operator else 'PROCTOR_FOCUS_LEAVE',
                      context='자동 실행한 감독관 창의 키 입력·창 이탈 시간 제외; 영상 감시는 유지')
+        remote = bool(self.remote_active())
         if engine.check_review():
-            self.log('REVIEW_REQUESTED', str(engine.review_generation),
-                     threshold=engine.config.review_threshold, cumulative=engine.total_points,
-                     reviewed=engine.reviewed_points, through=engine.reviewed_sequence)
-        if engine.review_pending and self.opened_generation != engine.review_generation and not self.remote_active():
+            self._notify(now, 'initial')
+        elif engine.review_pending:
+            # Also support a session whose engine was marked pending before attachment.
+            if self.last_alert_at is None:
+                self._notify(now, 'initial')
+            else:
+                elapsed = now-self.last_alert_at
+                score_due = engine.total_points-self.last_alert_points >= engine.config.review_reminder_points
+                time_due = elapsed >= engine.config.review_reminder_sec
+                if elapsed >= engine.config.review_reminder_min_sec and (score_due or time_due):
+                    self._notify(now, 'score' if score_due else 'time')
+        else:
+            self.last_alert_at = None
+        if self.remote_was_active and not remote and engine.review_pending:
+            self.opened_generation = 0  # Restore local delivery when the remote link disappears.
+        self.remote_was_active = remote
+        if engine.review_pending and self.opened_generation != engine.review_generation and not remote:
             if now >= self.next_open_attempt:
                 self.open_window(now)
         if now - self.last_status >= 1.0:

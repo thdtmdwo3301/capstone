@@ -269,7 +269,7 @@ class LiveReviewPolicyTests(unittest.TestCase):
         self.assertEqual(sum(e.kind=='REVIEW_REQUESTED' for e in read_snapshot(self.cfg.log_path).events),1)
 
     def test_failed_launch_retries_with_interval_and_logs_recovery_once(self):
-        self.opener.side_effect = [None, OSError('synthetic failure'), self.process]
+        self.opener.side_effect = [None, OSError('synthetic failure'), self.process, None]
         self.add(51); self.tick(100)
         self.assertTrue(self.review.open_failed)
         for now in (100.1, 101, 104.99): self.tick(now)
@@ -286,7 +286,7 @@ class LiveReviewPolicyTests(unittest.TestCase):
         self.assertEqual(kinds.count('REVIEW_WINDOW_RECOVERED'), 1)
         self.process.poll.return_value = 0
         self.tick(999)
-        self.assertEqual(self.opener.call_count, 3)  # normal close is not a failed launch
+        self.assertEqual(self.opener.call_count, 4)  # elapsed-time reminder reopens a closed window
 
     def test_failed_manual_reopen_is_retried_but_success_does_not_delay_new_call(self):
         self.add(51); self.tick(100)
@@ -357,6 +357,106 @@ class LiveReviewPolicyTests(unittest.TestCase):
         self.tick(101)
         self.opener.assert_called_once()
         self.assertEqual(self.engine.reviewed_points,0)
+
+    def alerts(self):
+        return [e for e in read_snapshot(self.cfg.log_path).events if e.kind == 'REVIEW_REQUESTED']
+
+    def test_reminder_score_boundary_cooldown_and_no_score_or_generation_change(self):
+        self.add(51); self.tick(100)
+        self.add(99, 101); self.tick(101)
+        self.assertEqual(len(self.alerts()), 1)
+        self.add(1, 102); self.tick(109.999)
+        self.assertEqual(len(self.alerts()), 1)
+        before = (self.engine.score, self.engine.total_points, self.engine.reviewed_points,
+                  self.engine.reviewed_sequence, self.engine.review_generation)
+        with patch('review_session._restore_review_window') as restore:
+            self.review.tick(110)
+            restore.assert_called_once_with(123)
+        after = (self.engine.score, self.engine.total_points, self.engine.reviewed_points,
+                 self.engine.reviewed_sequence, self.engine.review_generation)
+        self.assertEqual(before, after)
+        self.assertEqual(json.loads(self.alerts()[-1].row['Context'])['reason'], 'score')
+        self.assertEqual(len({e.row['EventId'] for e in self.alerts()}), 2)
+        self.opener.assert_called_once()
+        for now in (110, 111, 119): self.tick(now)
+        self.assertEqual(len(self.alerts()), 2)
+
+    def test_reminder_time_boundary_repeats_and_reopens_closed_window(self):
+        self.add(51); self.tick(100)
+        self.process.poll.return_value = 0
+        replacement = MagicMock(pid=456); replacement.poll.return_value = None
+        self.opener.return_value = replacement
+        self.tick(159.999); self.opener.assert_called_once()
+        self.tick(160)
+        self.assertEqual(self.opener.call_count, 2)
+        self.assertEqual(json.loads(self.alerts()[-1].row['Context'])['reason'], 'time')
+        self.tick(219.999); self.assertEqual(len(self.alerts()), 2)
+        self.tick(220); self.assertEqual(len(self.alerts()), 3)
+        self.assertTrue(self.engine.review_pending)
+        self.assertEqual((self.engine.total_points, self.engine.reviewed_points), (51, 0))
+
+    def test_reminder_large_jump_once_then_baseline_moves_to_current_total(self):
+        self.add(51); self.tick(100)
+        self.add(1000, 101); self.tick(110)
+        self.assertEqual(len(self.alerts()), 2)
+        self.tick(120); self.assertEqual(len(self.alerts()), 2)
+        self.add(100, 121); self.tick(121)
+        self.assertEqual(len(self.alerts()), 3)
+
+    def test_reminder_defer_continues_but_completed_review_stops_timer(self):
+        self.add(51); self.tick(100)
+        self.decide(read_snapshot(self.cfg.log_path), '판단 보류')
+        self.tick(160); self.assertEqual(len(self.alerts()), 2)
+        self.decide(read_snapshot(self.cfg.log_path))
+        self.tick(220); self.tick(999)
+        self.assertFalse(self.engine.review_pending)
+        self.assertEqual(len(self.alerts()), 2)
+
+    def test_reminder_new_pending_cycle_bypasses_previous_cooldown(self):
+        self.add(51); self.tick(100)
+        cutoff = read_snapshot(self.cfg.log_path)
+        self.add(100, 101); self.tick(110)
+        self.decide(cutoff)
+        self.tick(111)
+        self.assertEqual(len(self.alerts()), 3)
+        self.assertEqual(json.loads(self.alerts()[-1].row['Context'])['reason'], 'initial')
+        self.assertEqual(self.engine.review_generation, 2)
+        self.assertEqual(self.engine.reviewed_points, 51)
+
+    def test_reminder_failed_reopen_preserves_five_second_retry(self):
+        self.add(51); self.tick(100)
+        self.process.poll.return_value = 0
+        self.opener.return_value = None
+        self.tick(160); self.assertTrue(self.review.open_failed)
+        self.tick(164.999); self.assertEqual(self.opener.call_count, 2)
+        replacement = MagicMock(pid=456); replacement.poll.return_value = None
+        self.opener.return_value = replacement
+        self.tick(165); self.assertEqual(self.opener.call_count, 3)
+        self.assertFalse(self.review.open_failed)
+        self.assertEqual(len(self.alerts()), 2)
+
+    def test_reminder_remote_suppresses_popup_then_restores_previous_local_window(self):
+        self.add(51); self.tick(100)
+        self.review.remote_active = lambda: True
+        self.tick(101)
+        self.add(100, 110)
+        with patch('review_session._restore_review_window') as restore:
+            self.tick(110); restore.assert_not_called()
+            self.review.remote_active = lambda: False
+            self.tick(111); restore.assert_called_once_with(123)
+        self.opener.assert_called_once()
+        self.assertEqual(len(self.alerts()), 2)
+
+    def test_reminder_never_runs_without_pending_and_validates_config(self):
+        for now in (100, 160, 1000): self.tick(now)
+        self.assertEqual(self.alerts(), [])
+        self.opener.assert_not_called()
+        for field in ('review_reminder_points', 'review_reminder_sec', 'review_reminder_min_sec'):
+            for value in (0, -1, float('nan'), float('inf')):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    Config(**{field: value})
+        with self.assertRaises(ValueError):
+            Config(review_reminder_min_sec=61)
 
     def test_defer_preserves_pending_and_no_watermark_change(self):
         self.add(51); self.tick(100)

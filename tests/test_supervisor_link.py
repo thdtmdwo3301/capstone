@@ -110,6 +110,46 @@ class SupervisorLinkTests(unittest.TestCase):
         self.assertIsNone(controller.poll())
         self.assertEqual(read_snapshot(saved.with_name('reviewed_events.csv')).cumulative,51)
 
+    def test_reminder_tls_retransmission_and_both_uis_preserve_fixed_scope(self):
+        from reviewer import ReviewerApp
+        client = self.client()
+        _, engine, logger, sender, controller = client
+        review = ReviewSession(engine, logger, controller, MagicMock())
+        review.remote_active = lambda: True
+        event = RiskEvent(100, 'vision', 'HEAD_AWAY', 51)
+        accepted, _ = engine.add(event)
+        for item in accepted: logger.write(item, engine.score, engine.state)
+        with patch('review_session.time.monotonic', return_value=100): review.tick(100)
+        sender.sync_once()
+        state = self.server.registry.list_seats()[1]
+        initial_id = state.latest_review_id
+        root = tk.Tk(); root.withdraw()
+        app = SupervisorApp(root, self.server)
+        detail = tk.Toplevel(root)
+        ui = ReviewerApp(detail, state.path)
+        try:
+            ui._refresh(True)
+            cutoff = ui.review_snapshot
+            with patch.object(root, 'lift') as wall_lift, patch.object(detail, 'lift') as detail_lift:
+                with patch('review_session.time.monotonic', return_value=160): review.tick(160)
+                sender.sync_once()
+                state = self.server.registry.list_seats()[1]
+                self.assertNotEqual(initial_id, state.latest_review_id)
+                app._poll(); ui._refresh(True)
+                wall_lift.assert_called_once(); detail_lift.assert_called_once()
+                self.assertIs(ui.review_snapshot, cutoff)
+                self.assertEqual((engine.total_points, engine.reviewed_points), (51, 0))
+                sender.offset = 0; sender.sync_once()
+                app._poll(); ui._refresh(True)
+                wall_lift.assert_called_once(); detail_lift.assert_called_once()
+                self.assertEqual(state.path.read_bytes(), logger.session_path.read_bytes())
+                review.opener.assert_not_called()
+        finally:
+            ui.close(); app.closed = True
+            # _poll was explicitly called above as well as scheduled by construction.
+            for timer in root.tk.call('after', 'info'): root.after_cancel(timer)
+            root.destroy()
+
     def test_remote_terminal_action_reaches_only_its_session_and_retest_archives_remain(self):
         first=self.client(1);second=self.client(2)
         for client in (first,second):self.add(client,51);client[3].sync_once()
@@ -198,7 +238,8 @@ class SupervisorLinkTests(unittest.TestCase):
             self.add(client,51)
             self.assertEqual(read_snapshot(client[2].path).cumulative,51)
             release.set();sender.close()
-        self.assertIn('연결 확인 필요',sender.status)
+        self.assertIn('전송 미완료',sender.status)
+        self.assertEqual(json.loads(sender.transfer_report.read_text(encoding='utf-8'))['status'],'pending')
 
     def test_split_quoted_multiline_csv_records_are_not_sent_partially(self):
         client=self.client();logger=client[2]

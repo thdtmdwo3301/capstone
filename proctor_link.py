@@ -7,6 +7,7 @@ import hmac
 import http.client
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -400,6 +401,10 @@ class FrameSender:
         self._lock=threading.Lock();self._frame=None;self._last_submit=0
         self.stop=threading.Event();self.last_success=0;self.status='감독관 연결 중'
         self.thread=threading.Thread(target=self._run,daemon=True)
+        self._sync_lock=threading.Lock()
+        self._close_deadline=None
+        self._final_sync_ok=False
+        self.transfer_report=self.logger.path.parent/'transfer_reports'/f'{self.logger.session_id}.json'
 
     @property
     def connected(self):
@@ -419,6 +424,11 @@ class FrameSender:
         with self._lock: self._frame=small
 
     def sync_once(self):
+        # A recovery/closing caller must never send a second concurrent offset.
+        with self._sync_lock:
+            return self._sync_once()
+
+    def _sync_once(self):
         import cv2
         with self._lock:
             frame=self._frame;self._frame=None
@@ -443,7 +453,10 @@ class FrameSender:
         if type(offset) is not int or not 0<=offset<=self.logger.session_path.stat().st_size:
             raise ValueError('잘못된 로그 수신 확인')
         self.offset=offset
-        for decision in data.get('decisions',[]): self._accept_decision(decision)
+        # Closing/replaying a finished session transports evidence and results only.
+        # Never enqueue a late human command after the monitor has stopped polling.
+        if not self.stop.is_set():
+            for decision in data.get('decisions',[]): self._accept_decision(decision)
         self.last_success=time.monotonic();self.status=f'감독관 연결됨 · 자리 {self.connection.seat}'
 
     def _accept_decision(self,bundle):
@@ -471,12 +484,50 @@ class FrameSender:
     def _run(self):
         while True:
             finishing=self.stop.is_set()
-            try: self.sync_once()
+            if finishing and self._close_deadline is not None and time.monotonic() >= self._close_deadline:
+                return
+            success=False
+            try:
+                self.sync_once()
+                success=True
             except (OSError,ValueError,KeyError,TypeError,http.client.HTTPException) as error:
                 self.status='감독관 연결 확인 필요 · '+str(error)[:120]
-            if finishing: return
-            self.stop.wait(1/3)
+            if finishing:
+                self._final_sync_ok=success
+                if success and self.offset >= self.logger.session_path.stat().st_size:
+                    return
+                # Drain all chunks without the live frame interval, but do not
+                # hang shutdown forever when the other PC is unreachable.
+                if not success:
+                    remaining=max(0.0,(self._close_deadline or time.monotonic())-time.monotonic())
+                    time.sleep(min(.2,remaining))
+            else:
+                self.stop.wait(1/3)
 
-    def close(self):
+    def close(self, timeout=5.0):
+        if not math.isfinite(timeout) or timeout<0:
+            raise ValueError('종료 전송 제한 시간은 유한한 0 이상의 수여야 합니다.')
+        if self._close_deadline is None:
+            self._close_deadline=time.monotonic()+max(0.0,timeout)
         self.stop.set()
-        if self.thread.ident is not None: self.thread.join(timeout=5)
+        if self.thread.ident is not None:
+            self.thread.join(timeout=max(0.0,self._close_deadline-time.monotonic()))
+        size=self.logger.session_path.stat().st_size
+        complete=not self.thread.is_alive() and self._final_sync_ok and self.offset >= size
+        record={'version':1, 'session_id':self.logger.session_id,
+                'session_path':str(self.logger.session_path.resolve()),
+                'log_path':str(self.logger.path.resolve()), 'connection':asdict(self.connection),
+                'acknowledged_bytes':self.offset, 'local_bytes':size,
+                'status':'completed' if complete else 'pending',
+                'message':self.status,
+                'updated_at':datetime.now().astimezone().isoformat(timespec='seconds')}
+        try:
+            _write_json(self.transfer_report,record)
+        except OSError as error:
+            self.status='전송 결과 기록 실패 · '+str(error)[:120]
+            print(self.status,flush=True)
+            return False
+        if not complete:
+            self.status=f'감독관 전송 미완료 · 원본 보존 · {self.transfer_report}'
+            print(self.status,flush=True)
+        return complete
